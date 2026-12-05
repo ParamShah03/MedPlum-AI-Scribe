@@ -40,12 +40,45 @@ class GroundingTests(unittest.TestCase):
             with self.subTest(), self.assertRaises(ValueError):
                 split_transcript(invalid)
 
+    @staticmethod
+    def model_response(section):
+        return io.BytesIO(json.dumps({'message': {'content': json.dumps({'section': section})}}).encode())
+
     def test_mocked_model_round_trip(self):
-        mock_response = io.BytesIO(json.dumps({'message': {'content': json.dumps(self.valid)}}).encode())
-        with patch('urllib.request.urlopen', return_value=mock_response):
+        responses = [self.model_response(s) for s in ('subjective', 'assessment', 'plan')]
+        with patch('urllib.request.urlopen', side_effect=responses) as call:
             result = generate('\n'.join(l['text'] for l in self.lines))
+        self.assertEqual(call.call_count, 3)
         self.assertEqual(set(result), set(SECTIONS))
         self.assertEqual(result['plan'][0]['text'], self.lines[2]['text'])
+        self.assertEqual(result['objective'], [])
+
+    def test_ignore_preserves_original_line_ids(self):
+        responses = [self.model_response('ignore'), self.model_response('subjective')]
+        with patch('urllib.request.urlopen', side_effect=responses):
+            result = generate('Clinician: How are you?\nPatient: No fever.')
+        self.assertEqual(result['subjective'], [{'id': 2, 'text': 'Patient: No fever.'}])
+
+    def test_all_ignored_is_explicit_failure(self):
+        with patch('urllib.request.urlopen', return_value=self.model_response('ignore')):
+            with self.assertRaisesRegex(ValueError, 'No clinical evidence selected'):
+                generate('Clinician: Hello.')
+
+    def test_reject_invalid_category(self):
+        with patch('urllib.request.urlopen', return_value=self.model_response('invented')):
+            with self.assertRaises(ValueError):
+                generate('Patient: No fever.')
+
+    def test_no_partial_draft_after_model_failure(self):
+        responses = [self.model_response('subjective'), OSError('connection refused')]
+        with patch('urllib.request.urlopen', side_effect=responses):
+            with self.assertRaises(RuntimeError):
+                generate('Patient: No fever.\nClinician: Lungs clear.')
+
+    def test_total_deadline(self):
+        with patch('scribe.time.monotonic', side_effect=[0, 181]):
+            with self.assertRaisesRegex(ValueError, 'took too long'):
+                generate('Patient: No fever.')
 
     def test_model_unavailable(self):
         with patch('urllib.request.urlopen', side_effect=OSError('connection refused')):

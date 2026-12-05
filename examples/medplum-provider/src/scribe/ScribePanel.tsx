@@ -204,7 +204,16 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
         <Button disabled={!consent || !transcript.trim() || disabled} onClick={() => { if (!evidence || window.confirm('Replace the current draft with a new generation?')) void runInference('soap'); }}>Generate SOAP draft</Button>
         {evidence && <>
           <Title order={4}>3. Review and edit SOAP note</Title>
-          <Text size="sm" c="dimmed">The model selects exact transcript lines rather than inventing clinical statements. Classification and transcription can still be wrong. Missing sections are explicitly marked.</Text>
+          <Text size="sm" c="dimmed">The model selects exact transcript lines rather than inventing clinical statements. Classification and transcription can still be wrong. Unselected sections require review; an empty section does not prove the conversation lacked information.</Text>
+          {(() => {
+            const lines = transcript.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+            const selected = new Set(sections.flatMap((s) => evidence[s].map((item) => item.id)));
+            const unselected = lines.map((text, i) => ({ text, id: i + 1 })).filter((line) => !selected.has(line.id));
+            return unselected.length > 0 && <Alert color="yellow" title={`${unselected.length} unselected transcript line(s)`}>
+              <Text size="sm">Review these for potentially omitted clinical information before saving.</Text>
+              <details><summary>View unselected lines</summary>{unselected.map((line) => <Text key={line.id} size="sm" mt="xs">Line {line.id}: {line.text}</Text>)}</details>
+            </Alert>;
+          })()}
           <SimpleGrid cols={{ base: 1, lg: 2 }}>
             {sections.map((s) => <Card key={s} withBorder padding="sm"><Stack gap="xs">
               <Textarea label={`${s[0].toUpperCase()}${s.slice(1)}`} value={draft[s]} onChange={(e) => { const value = e.currentTarget.value; setDraft((old) => ({ ...old, [s]: value })); setReviewed(false); }} autosize minRows={4} maxRows={10} disabled={disabled} />
