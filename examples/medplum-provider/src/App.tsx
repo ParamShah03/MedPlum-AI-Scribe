@@ -30,6 +30,8 @@ const SETUP_DISMISSED_KEY = 'medplum-provider-setup-completed';
 const PROVIDER_HIDE_GET_STARTED_SETTING = 'hideGetStarted';
 
 import { EncountersPage } from './pages/encounter/EncountersPage';
+import { ScribeDemoPage } from './scribe/ScribeDemoPage';
+import { localMedplum } from './scribe/scribeCore';
 import { FaxPage } from './pages/fax/FaxPage';
 import { GetStartedPage } from './pages/getstarted/GetStartedPage';
 import { DoseSpotFavoritesPage } from './pages/integrations/DoseSpotFavoritesPage';
@@ -194,6 +196,7 @@ export function App(): JSX.Element | null {
                     : []),
                   { icon: <IconUserPlus />, label: 'New Patient', href: '/onboarding' },
                   { icon: <IconApps />, label: 'Integrations', href: '/integrations' },
+                  ...(localMedplum(medplum.getBaseUrl()) ? [{ icon: <IconClipboardCheck />, label: 'Scribe Demo', href: '/scribe-demo' }] : []),
                   ...(hasBilling
                     ? [{ icon: <IconReceipt2 />, label: 'Billing Settings', href: '/Settings/Billing' }]
                     : []),
@@ -231,6 +234,7 @@ export function App(): JSX.Element | null {
           {profile ? (
             <>
               <Route path="/getstarted" element={<GetStartedPage />} />
+              <Route path="/scribe-demo" element={<ScribeDemoPage />} />
               <Route path="/Spaces/Communication" element={<SpacesPage />}>
                 <Route index element={<SpacesPage />} />
                 <Route path=":topicId" element={<SpacesPage />} />

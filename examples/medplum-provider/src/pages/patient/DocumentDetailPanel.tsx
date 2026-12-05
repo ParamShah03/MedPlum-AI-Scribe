@@ -10,6 +10,7 @@ import type { JSX, ReactNode } from 'react';
 import { useState } from 'react';
 import { SendFaxModal } from '../../components/fax/SendFaxModal';
 import { getDocumentTypeDisplay } from './DocumentReference.utils';
+import { decodeText } from '../../scribe/scribeCore';
 import { EditDocumentDetailsModal } from './EditDocumentDetailsModal';
 
 // Subtle 1px frame drawn around attachment previews (PDF iframe, images, video). Theme-aware so the
@@ -99,7 +100,15 @@ export function DocumentDetailPanel({
 
             <Divider />
 
-            {isPdfLike(attachment) ? (
+            {attachment?.contentType === 'text/plain' && attachment.data ? (
+              <Box p="md" style={{ flex: 1, overflowY: 'auto' }}>
+                <Text component="pre" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+                  {decodeText(attachment.data)}
+                </Text>
+                <Divider my="md" />
+                <DocumentMetadata item={item} contentType={attachment.contentType} />
+              </Box>
+            ) : isPdfLike(attachment) ? (
               <>
                 <Box p="md" style={{ flex: 1, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
                   {attachmentUrl && (
