@@ -49,7 +49,7 @@ def validate_selection(selection, lines):
 
 CLASSIFY_PROMPT = """Classify one clinical statement into exactly one category.
 
-subjective: Patient-reported symptoms and history.
+subjective: Patient-reported symptoms and history, including medications taken or not taken, allergies, and denials. A report of past or current medication use is history, not a treatment recommendation.
 objective: Measured vital signs and physical examination findings.
 assessment: Clinician's diagnosis or suspected diagnosis.
 plan: Treatment recommendations and follow-up.
@@ -57,6 +57,12 @@ ignore: Questions, greetings, irrelevant or ambiguous information.
 
 Examples:
 Patient reports knee pain. -> subjective
+Patient: I take metformin every morning. -> subjective
+Patient: I have not taken pain medicine today. -> subjective
+No, I haven't used any inhalers. -> subjective
+Patient: I am allergic to penicillin. -> subjective
+Clinician: Have you taken any medication? -> ignore
+Clinician: Start taking the prescribed medication tomorrow. -> plan
 Blood pressure is 120/80. -> objective
 Heart sounds are normal. -> objective
 Clinician suspects a muscle strain. -> assessment

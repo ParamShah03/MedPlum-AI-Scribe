@@ -39,6 +39,34 @@ export function validateEvidence(value: unknown, transcript: string): SoapEviden
   return validated;
 }
 
+// A clinician may explicitly select a source line the model omitted. Keep existing
+// edits intact; never use an arbitrary caller-supplied string as source evidence.
+export function assignEvidence(
+  evidence: SoapEvidence,
+  draft: SoapDraft,
+  transcript: string,
+  id: number,
+  section: Section
+): { evidence: SoapEvidence; draft: SoapDraft } {
+  const current = validateEvidence(evidence, transcript);
+  const lines = transcript.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (!sections.includes(section) || !Number.isInteger(id) || id < 1 || !lines[id - 1]) {
+    throw new Error('Invalid source line or section.');
+  }
+  if (sections.some((s) => current[s].some((item) => item.id === id))) {
+    throw new Error('This line is already assigned.');
+  }
+  const text = lines[id - 1];
+  const existing = draft[section].trim();
+  const nextText = !existing || existing === MISSING ? text
+    : existing.split(/\r?\n/).some((line) => line.trim() === text) ? draft[section]
+      : `${draft[section].trimEnd()}\n${text}`;
+  return {
+    evidence: { ...current, [section]: [...current[section], { id, text }].sort((a, b) => a.id - b.id) },
+    draft: { ...draft, [section]: nextText },
+  };
+}
+
 export function toDraft(evidence: SoapEvidence): SoapDraft {
   return Object.fromEntries(sections.map((s) => [s, evidence[s].map((e) => e.text).join('\n') || MISSING])) as SoapDraft;
 }

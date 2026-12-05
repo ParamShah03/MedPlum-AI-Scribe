@@ -5,8 +5,8 @@ import { useMedplum, useMedplumProfile } from '@medplum/react';
 import type { JSX } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { assertVisit, decodeText, emptyDraft, encodeText, formatNote, IDENTIFIER_SYSTEM, localMedplum, MAX_AUDIO, sampleTranscript, sections, toDraft, validateEvidence } from './scribeCore';
-import type { SoapEvidence } from './scribeCore';
+import { assignEvidence, assertVisit, decodeText, emptyDraft, encodeText, formatNote, IDENTIFIER_SYSTEM, localMedplum, MAX_AUDIO, sampleTranscript, sections, toDraft, validateEvidence } from './scribeCore';
+import type { Section, SoapEvidence } from './scribeCore';
 
 const SERVICE = 'http://127.0.0.1:8765';
 const MAX_DURATION_MS = 10 * 60 * 1000;
@@ -32,6 +32,7 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
   const [transcript, setTranscript] = useState('');
   const [evidence, setEvidence] = useState<SoapEvidence>();
   const [draft, setDraft] = useState(emptyDraft);
+  const [manualIds, setManualIds] = useState<number[]>([]);
   const [reviewed, setReviewed] = useState(false);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -81,7 +82,7 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
   }, [encounter.id, local, matching, medplum, open, patient.id, savedId]);
 
   function invalidate(): void {
-    setEvidence(undefined); setDraft(emptyDraft()); setReviewed(false);
+    setEvidence(undefined); setDraft(emptyDraft()); setManualIds([]); setReviewed(false);
   }
   function changeTranscript(text: string): void { setTranscript(text); invalidate(); }
   function acceptAudio(blob: Blob): void {
@@ -139,7 +140,7 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
       } else {
         const r = await request(kind, JSON.stringify({ transcript: source }), 'application/json', abort.current.signal) as { sections?: unknown };
         const result = validateEvidence(r.sections, source);
-        if (alive.current) { setEvidence(result); setDraft(toDraft(result)); setReviewed(false); }
+        if (alive.current) { setEvidence(result); setDraft(toDraft(result)); setManualIds([]); setReviewed(false); }
       }
     } catch (err) { if (alive.current) setError(err instanceof Error ? err.message : 'Local inference failed.'); }
     finally { clearTimeout(timeout); abort.current = null; inFlight.current = false; if (alive.current) setBusy(''); }
@@ -176,6 +177,17 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
     finally { inFlight.current = false; if (alive.current) setBusy(''); }
   }
 
+  function addSource(id: number, section: Section): void {
+    if (!evidence || !consent || disabled || inFlight.current) return;
+    try {
+      const next = assignEvidence(evidence, draft, transcript, id, section);
+      setEvidence(next.evidence); setDraft(next.draft);
+      setManualIds((old) => [...old, id]); setReviewed(false); setError('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to assign source line.');
+    }
+  }
+
   function reset(): void {
     setConsent(false); setAudio(undefined); changeTranscript(''); setError(''); setSavedId(undefined); setAttemptedText(undefined); setSession(crypto.randomUUID());
   }
@@ -204,20 +216,29 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
         <Button disabled={!consent || !transcript.trim() || disabled} onClick={() => { if (!evidence || window.confirm('Replace the current draft with a new generation?')) void runInference('soap'); }}>Generate SOAP draft</Button>
         {evidence && <>
           <Title order={4}>3. Review and edit SOAP note</Title>
-          <Text size="sm" c="dimmed">The model selects exact transcript lines rather than inventing clinical statements. Classification and transcription can still be wrong. Unselected sections require review; an empty section does not prove the conversation lacked information.</Text>
+          <Text size="sm" c="dimmed">The model selects exact transcript lines rather than inventing clinical statements. Classification and transcription can still be wrong. Unselected sections require review; an empty section does not prove the conversation lacked information. Source evidence shows selected lines, not validation of subsequent clinician edits.</Text>
           {(() => {
             const lines = transcript.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
             const selected = new Set(sections.flatMap((s) => evidence[s].map((item) => item.id)));
             const unselected = lines.map((text, i) => ({ text, id: i + 1 })).filter((line) => !selected.has(line.id));
             return unselected.length > 0 && <Alert color="yellow" title={`${unselected.length} unselected transcript line(s)`}>
-              <Text size="sm">Review these for potentially omitted clinical information before saving.</Text>
-              <details><summary>View unselected lines</summary>{unselected.map((line) => <Text key={line.id} size="sm" mt="xs">Line {line.id}: {line.text}</Text>)}</details>
+              <Text size="sm">Review these for potentially omitted clinical information before saving. Add relevant lines to a section; leave questions and greetings unselected.</Text>
+              <details><summary>View unselected lines</summary>{unselected.map((line) => <Card key={line.id} withBorder padding="sm" mt="xs">
+                <Stack gap="xs">
+                  <Text size="sm">Line {line.id}: {line.text}</Text>
+                  <Group gap="xs">
+                    {sections.map((section) => <Button key={section} size="compact-xs" variant="default" disabled={!consent || disabled} onClick={() => addSource(line.id, section)}>
+                      + {section[0].toUpperCase()}{section.slice(1)}
+                    </Button>)}
+                  </Group>
+                </Stack>
+              </Card>)}</details>
             </Alert>;
           })()}
           <SimpleGrid cols={{ base: 1, lg: 2 }}>
             {sections.map((s) => <Card key={s} withBorder padding="sm"><Stack gap="xs">
               <Textarea label={`${s[0].toUpperCase()}${s.slice(1)}`} value={draft[s]} onChange={(e) => { const value = e.currentTarget.value; setDraft((old) => ({ ...old, [s]: value })); setReviewed(false); }} autosize minRows={4} maxRows={10} disabled={disabled} />
-              <details><summary>Source evidence ({evidence[s].length})</summary>{evidence[s].map((item) => <Text key={item.id} size="sm" mt="xs">Line {item.id}: {item.text}</Text>)}{!evidence[s].length && <Text size="sm">No selected evidence.</Text>}</details>
+              <details><summary>Source evidence ({evidence[s].length})</summary>{evidence[s].map((item) => <Text key={item.id} size="sm" mt="xs">Line {item.id}: {item.text} {manualIds.includes(item.id) && <Badge size="xs" variant="light">Clinician added</Badge>}</Text>)}{!evidence[s].length && <Text size="sm">No selected evidence.</Text>}</details>
             </Stack></Card>)}
           </SimpleGrid>
           <Checkbox checked={reviewed} disabled={disabled} label="I reviewed the transcript and all four SOAP sections, corrected errors, and verified the patient and encounter." onChange={(e) => setReviewed(e.currentTarget.checked)} />
