@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { assignEvidence, assertVisit, decodeText, encodeText, formatNote, localMedplum, MISSING, toDraft, validateEvidence } from './scribeCore';
+import { assignEvidence, assertVisit, decodeText, encodeText, formatClinicalLine, formatDuration, formatNote, localMedplum, MISSING, sampleTranscript, toClinicalDraft, toDraft, validateEvidence, workflowStage } from './scribeCore';
 
 const transcript = 'Patient: No fever.\nClinician: Possible viral illness.';
 const evidence = { subjective: [{ id: 1, text: 'Patient: No fever.' }], objective: [], assessment: [{ id: 2, text: 'Clinician: Possible viral illness.' }], plan: [] };
@@ -58,5 +58,57 @@ describe('clinician evidence assignment', () => {
   });
   it('rejects mismatched original evidence', () => {
     expect(() => assignEvidence(evidence, toDraft(evidence), source.replace('No fever', 'Fever'), 3, 'subjective')).toThrow();
+  });
+});
+
+
+describe('clinical formatting and workflow', () => {
+  it('formats the sample while retaining original source evidence', () => {
+    const lines = sampleTranscript.split('\n').map((text, i) => ({ id: i + 1, text }));
+    const original = validateEvidence({ subjective: lines.slice(0, 2), objective: lines.slice(2, 4), assessment: [lines[4]], plan: [lines[5]] }, sampleTranscript);
+    const before = JSON.stringify(original);
+    const draft = toClinicalDraft(original);
+    expect(draft.subjective).toContain('Patient reports having had a dry cough for three days. No fever or shortness of breath.');
+    expect(draft.subjective).toContain('Patient reports not taking any medication for the cough.');
+    expect(draft.objective).toContain('98.6 degrees Fahrenheit and oxygen saturation is 98 percent.');
+    expect(draft.assessment).toBe('Clinician assessment: a possible viral upper respiratory infection.');
+    expect(draft.plan).toBe('Agreed plan: rest, fluids, and follow-up if symptoms worsen.');
+    expect(JSON.stringify(original)).toBe(before);
+    expect(toDraft(original).subjective).toContain(lines[0].text);
+  });
+  it('preserves negation, dosage, dates and qualifiers', () => {
+    expect(formatClinicalLine('subjective', "Patient: I haven't taken 2.5 mg since Monday.")).toBe('Patient reports not having taken 2.5 mg since Monday.');
+    expect(formatClinicalLine('assessment', 'Clinician: My assessment is uncertain; cannot rule out X.')).toBe('Clinician assessment: uncertain; cannot rule out X.');
+    expect(formatClinicalLine('plan', 'Clinician: We agreed on follow-up only if symptoms worsen.')).toBe('Agreed plan: follow-up only if symptoms worsen.');
+  });
+  it('does not rewrite unknown speakers, questions, or section mismatches', () => {
+    expect(formatClinicalLine('subjective', 'I have had a cough.')).toBe('I have had a cough.');
+    expect(formatClinicalLine('objective', 'Clinician: Your temperature is 98.6?')).toBe('Clinician: Your temperature is 98.6?');
+    expect(formatClinicalLine('assessment', 'Patient: I have had a cough.')).toBe('Patient: I have had a cough.');
+  });
+  it('keeps empty sections marked missing', () => {
+    expect(toClinicalDraft(evidence).objective).toBe(MISSING);
+    expect(toClinicalDraft(evidence).plan).toBe(MISSING);
+  });
+  it('preserves formatted clinician edits when adding source evidence', () => {
+    const next = assignEvidence(evidence, { ...toClinicalDraft(evidence), subjective: 'Denies fever.' }, `${transcript}\nPatient: No medication.`, 3, 'subjective');
+    expect(next.draft.subjective).toBe('Denies fever.\nPatient: No medication.');
+  });
+  it('formats elapsed recording time', () => {
+    expect(formatDuration(0)).toBe('00:00');
+    expect(formatDuration(65999)).toBe('01:05');
+    expect(formatDuration(600000)).toBe('10:00');
+  });
+  it('tracks workflow stages and returns to review after edits', () => {
+    const initial = { capturing: false, hasAudio: false, hasTranscript: false, hasDraft: false, reviewed: false, saved: false };
+    const captured = { ...initial, hasAudio: true };
+    const drafted = { ...captured, hasTranscript: true, hasDraft: true };
+    expect(workflowStage(initial)).toBe(0);
+    expect(workflowStage(captured)).toBe(1);
+    expect(workflowStage(drafted)).toBe(2);
+    expect(workflowStage({ ...drafted, reviewed: true })).toBe(3);
+    expect(workflowStage({ ...drafted, reviewed: true, saved: true })).toBe(4);
+    expect(workflowStage({ ...drafted, capturing: true })).toBe(0);
+    expect(workflowStage({ ...drafted, hasDraft: false })).toBe(1);
   });
 });

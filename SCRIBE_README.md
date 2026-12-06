@@ -8,8 +8,9 @@ This overlay targets Medplum upstream commit `280dc02b000eeaa131118b4033be1a53d1
 
 - Record microphone audio (up to ten minutes / 25 MB), upload an audio file, or use a sample transcript to test the non-audio workflow.
 - Local English speech recognition with faster-whisper; transcript editing before generation.
-- Local Ollama model selects transcript line IDs for Subjective, Objective, Assessment and Plan. The service and client independently validate evidence and reconstruct the draft from exact text. No model-generated clinical prose is accepted. Missing evidence is labeled, not filled with assumptions.
-- Four editable SOAP sections, source evidence, explicit clinician review checkbox, unsigned save.
+- Local Ollama model selects transcript line IDs for Subjective, Objective, Assessment and Plan. The service and client independently validate exact source evidence. The draft uses limited deterministic formatting of recognized speaker-labeled statements, with verbatim fallback and a restore-verbatim action. No model-generated clinical prose is accepted. Missing evidence is labeled, not filled with assumptions.
+- Four editable SOAP sections, source evidence with AI/clinician attribution, one-click assignment of unselected source lines, explicit clinician review checkbox, unsigned save.
+- Guided workflow, recording timer, and actual browser request times for transcription and SOAP generation.
 - Saved notes are FHIR R4 `DocumentReference` resources (status `current`, docStatus `preliminary`), with subject `Patient/{id}`, context.encounter `Encounter/{id}`, authenticated practitioner author, LOINC progress-note type, and UTF-8 inline plain-text attachment. The existing chart note is not overwritten. The encounter panel lists saved notes and the Documents screen can preview the text.
 - Demo setup creates two fictional patients and encounters; repeat runs reuse resources using conditional create.
 
@@ -77,10 +78,10 @@ Do not overwrite an existing customized `.env`; edit it instead. Open `http://lo
 Terminal C: launch the Ollama app, or run `ollama serve` if it is not already running. In another terminal:
 
 ```bash
-ollama pull qwen2.5:7b
+ollama pull qwen2.5:3b
 ```
 
-A smaller local model may work on a low-memory machine, but must be checked for classification quality. Set `SCRIBE_LLM_MODEL` to the chosen locally installed model if changing it. The default Whisper model is `base.en`; set `SCRIBE_WHISPER_MODEL` to another compatible English Whisper model if needed. The first audio request may need to download model weights; prime this before a walkthrough.
+The default Ollama model is `qwen2.5:3b`; set `SCRIBE_LLM_MODEL` to another locally installed model if changing it. The default Whisper model is `small.en`; set `SCRIBE_WHISPER_MODEL` to another compatible English Whisper model if needed. The first audio request may need to download model weights; prime this before a walkthrough.
 
 Terminal D (from Medplum repo root):
 
@@ -166,7 +167,7 @@ Manual acceptance checks (record actual results and failures):
 
 Medplum owns identity, encounter state, authorization and persistence. React/Mantine fit the Provider codebase; a tiny Python sidecar isolates audio/LLM dependencies. The AI receives transcript text only, no Medplum access token or identifiers. It has no access to orders, diagnoses or chart mutation APIs. The conditional-create identifier makes retries idempotent within a live session; reloading after an ambiguous response loses that in-memory key, so check existing saved notes before starting a new session. A fresh encounter read checks patient association/status immediately before save, but does not atomically coordinate with concurrent chart signing. DocumentReference is a separate preliminary note, not a legally signed ClinicalImpression. Existing note is not replaced or signed. Full interoperability and policy checks are still needed.
 
-The extractive approach prevents new words in generated note content, but does not prove semantic accuracy. Whisper can mishear words; an LLM can select an irrelevant line, misclassify a question, omit content or lose context, and clinician edits can add content. There is no diarization, no medical accuracy validation, no long-recording streaming, and no model evaluation dataset yet. No raw audio or transcript is intentionally persisted by this app; only the reviewed note is saved in Medplum. Audio exists temporarily on local disk during inference; process crashes may leave temporary files. Local models may download weights from the internet on first use. Do not use real PHI. A production version would need authenticated inference, access-policy integration, consent and retention governance, audit/provenance, durable idempotency, concurrency protection, speaker attribution, medical evaluation, browser/end-to-end tests and operational monitoring.
+The extractive model response is constrained to source evidence; deterministic display formatting can change wording, and the clinician must verify that meaning is preserved. Neither approach proves semantic accuracy. Whisper can mishear words; an LLM can select an irrelevant line, misclassify a question, omit content or lose context, and clinician edits can add content. There is no diarization, no medical accuracy validation, no long-recording streaming. `evaluate_soap.py` provides a small development regression dataset, not independent clinical validation. `benchmark_whisper.py` compares speech recognition on the same reference audio. No raw audio or transcript is intentionally persisted by this app; only the reviewed note is saved in Medplum. Audio exists temporarily on local disk during inference; process crashes may leave temporary files. Local models may download weights from the internet on first use. Do not use real PHI. A production version would need authenticated inference, access-policy integration, consent and retention governance, audit/provenance, durable idempotency, concurrency protection, speaker attribution, medical evaluation, browser/end-to-end tests and operational monitoring.
 
 ## AI use and time spent (complete before sending)
 

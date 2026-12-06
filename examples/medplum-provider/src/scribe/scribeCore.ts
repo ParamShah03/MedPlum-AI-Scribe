@@ -71,6 +71,46 @@ export function toDraft(evidence: SoapEvidence): SoapDraft {
   return Object.fromEntries(sections.map((s) => [s, evidence[s].map((e) => e.text).join('\n') || MISSING])) as SoapDraft;
 }
 
+// Only rewrite explicitly attributed, recognizable sentence openings. Keep the
+// full remainder (including negation, numbers, uncertainty and conditions).
+// Unknown openings and questions stay verbatim for clinician review.
+export function formatClinicalLine(section: Section, text: string): string {
+  if (text.includes('?') || /[\r\n]/.test(text)) return text;
+  if (section === 'subjective') {
+    return text
+      .replace(/^Patient: I have had (?=\S)/i, 'Patient reports having had ')
+      .replace(/^Patient: I am not taking (?=\S)/i, 'Patient reports not taking ')
+      .replace(/^Patient: I have not taken (?=\S)/i, 'Patient reports not having taken ')
+      .replace(/^Patient: I haven't taken (?=\S)/i, 'Patient reports not having taken ');
+  }
+  if (section === 'objective') {
+    return text
+      .replace(/^Clinician: Your temperature is (?=\d)/i, 'Clinician: Temperature: ')
+      .replace(/^Clinician: Your oxygen saturation is (?=\d)/i, 'Clinician: Oxygen saturation: ')
+      .replace(/^Clinician: Your lungs sound (?=\S)/i, 'Clinician: Lungs sound ');
+  }
+  if (section === 'assessment') return text.replace(/^Clinician: My assessment is (?=\S)/i, 'Clinician assessment: ');
+  if (section === 'plan') return text.replace(/^Clinician: We agreed on (?=\S)/i, 'Agreed plan: ');
+  return text;
+}
+
+// Source evidence remains unchanged; presentation is a separate layer.
+export function toClinicalDraft(evidence: SoapEvidence): SoapDraft {
+  return Object.fromEntries(sections.map((s) => [s, evidence[s].map((e) => formatClinicalLine(s, e.text)).join('\n') || MISSING])) as SoapDraft;
+}
+
+export function formatDuration(ms: number): string {
+  const total = Math.max(0, Math.floor(ms / 1000));
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+export function workflowStage(state: { capturing: boolean; hasAudio: boolean; hasTranscript: boolean; hasDraft: boolean; reviewed: boolean; saved: boolean }): number {
+  if (state.saved) return 4;
+  if (state.capturing) return 0;
+  if (state.hasDraft) return state.reviewed ? 3 : 2;
+  return state.hasAudio || state.hasTranscript ? 1 : 0;
+}
+
 export function formatNote(draft: SoapDraft): string {
   return sections.map((s) => `${s[0].toUpperCase()}${s.slice(1)}\n${draft[s].trim() || MISSING}`).join('\n\n');
 }

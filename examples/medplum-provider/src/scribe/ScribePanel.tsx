@@ -1,11 +1,11 @@
-import { Alert, Badge, Button, Card, Checkbox, FileButton, Group, SimpleGrid, Stack, Text, Textarea, Title } from '@mantine/core';
+import { Alert, Badge, Button, Card, Checkbox, FileButton, Group, Loader, SimpleGrid, Stack, Text, Textarea, Title } from '@mantine/core';
 import type { WithId } from '@medplum/core';
 import type { DocumentReference, Encounter, Patient } from '@medplum/fhirtypes';
 import { useMedplum, useMedplumProfile } from '@medplum/react';
 import type { JSX } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { assignEvidence, assertVisit, decodeText, emptyDraft, encodeText, formatNote, IDENTIFIER_SYSTEM, localMedplum, MAX_AUDIO, sampleTranscript, sections, toDraft, validateEvidence } from './scribeCore';
+import { assignEvidence, assertVisit, decodeText, emptyDraft, encodeText, formatDuration, formatNote, IDENTIFIER_SYSTEM, localMedplum, MAX_AUDIO, sampleTranscript, sections, toClinicalDraft, toDraft, validateEvidence, workflowStage } from './scribeCore';
 import type { Section, SoapEvidence } from './scribeCore';
 
 const SERVICE = 'http://127.0.0.1:8765';
@@ -27,6 +27,10 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
   const [open, setOpen] = useState(false);
   const [consent, setConsent] = useState(false);
   const [recording, setRecording] = useState(false);
+  const [recordingMs, setRecordingMs] = useState<number>();
+  const [transcriptionMs, setTranscriptionMs] = useState<number>();
+  const [generationMs, setGenerationMs] = useState<number>();
+  const recordingStart = useRef<number | undefined>(undefined);
   const [audio, setAudio] = useState<Blob>();
   const [audioUrl, setAudioUrl] = useState('');
   const [transcript, setTranscript] = useState('');
@@ -66,6 +70,16 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
   }, []);
 
   useEffect(() => {
+    if (!recording) return;
+    const tick = () => {
+      if (recordingStart.current !== undefined) setRecordingMs(performance.now() - recordingStart.current);
+    };
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+  }, [recording]);
+
+  useEffect(() => {
     if (!audio) { setAudioUrl(''); return; }
     const url = URL.createObjectURL(audio);
     setAudioUrl(url);
@@ -82,12 +96,12 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
   }, [encounter.id, local, matching, medplum, open, patient.id, savedId]);
 
   function invalidate(): void {
-    setEvidence(undefined); setDraft(emptyDraft()); setManualIds([]); setReviewed(false);
+    setEvidence(undefined); setDraft(emptyDraft()); setManualIds([]); setReviewed(false); setGenerationMs(undefined);
   }
   function changeTranscript(text: string): void { setTranscript(text); invalidate(); }
-  function acceptAudio(blob: Blob): void {
+  function acceptAudio(blob: Blob, durationMs?: number): void {
     if (!blob.size || blob.size > MAX_AUDIO) { setError('Audio must be non-empty and at most 25 MB.'); return; }
-    setAudio(blob); changeTranscript(''); setError('');
+    setAudio(blob); setRecordingMs(durationMs); setTranscriptionMs(undefined); changeTranscript(''); setError('');
   }
   function stop(): void {
     if (stopTimer.current) clearTimeout(stopTimer.current);
@@ -118,10 +132,13 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
         mic.getTracks().forEach((t) => t.stop());
         if (stopTimer.current) clearTimeout(stopTimer.current);
         if (!alive.current) return;
+        const elapsed = recordingStart.current === undefined ? undefined : performance.now() - recordingStart.current;
+        recordingStart.current = undefined;
         setRecording(false);
-        if (!failed) acceptAudio(new Blob(chunks, { type: mr.mimeType || 'audio/webm' }));
+        if (!failed) acceptAudio(new Blob(chunks, { type: mr.mimeType || 'audio/webm' }), elapsed);
+        else setRecordingMs(undefined);
       };
-      mr.start(1000); setRecording(true); stopTimer.current = setTimeout(stop, MAX_DURATION_MS);
+      mr.start(1000); recordingStart.current = performance.now(); setRecordingMs(0); setRecording(true); stopTimer.current = setTimeout(stop, MAX_DURATION_MS);
     } catch { stream.current?.getTracks().forEach((t) => t.stop()); if (alive.current) setError('Microphone access failed. Allow permission or upload audio.'); }
     finally { inFlight.current = false; if (alive.current) setBusy(''); }
   }
@@ -130,17 +147,18 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
     const source = transcript;
     if (kind === 'transcribe' && !audio) return;
     inFlight.current = true; setBusy(kind === 'transcribe' ? 'Transcribing audio locally' : 'Generating grounded SOAP draft'); setError('');
+    const started = performance.now();
     abort.current = new AbortController();
     const timeout = setTimeout(() => abort.current?.abort(), 240000);
     try {
       if (kind === 'transcribe' && audio) {
         const r = await request(kind, audio, audio.type || 'audio/wav', abort.current.signal) as { transcript?: unknown };
         if (typeof r.transcript !== 'string' || !r.transcript.trim()) throw new Error('No transcript returned.');
-        if (alive.current) changeTranscript(r.transcript);
+        if (alive.current) { changeTranscript(r.transcript); setTranscriptionMs(performance.now() - started); }
       } else {
         const r = await request(kind, JSON.stringify({ transcript: source }), 'application/json', abort.current.signal) as { sections?: unknown };
         const result = validateEvidence(r.sections, source);
-        if (alive.current) { setEvidence(result); setDraft(toDraft(result)); setManualIds([]); setReviewed(false); }
+        if (alive.current) { setEvidence(result); setDraft(toClinicalDraft(result)); setManualIds([]); setReviewed(false); setGenerationMs(performance.now() - started); }
       }
     } catch (err) { if (alive.current) setError(err instanceof Error ? err.message : 'Local inference failed.'); }
     finally { clearTimeout(timeout); abort.current = null; inFlight.current = false; if (alive.current) setBusy(''); }
@@ -189,41 +207,67 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
   }
 
   function reset(): void {
-    setConsent(false); setAudio(undefined); changeTranscript(''); setError(''); setSavedId(undefined); setAttemptedText(undefined); setSession(crypto.randomUUID());
+    setConsent(false); setAudio(undefined); setRecordingMs(undefined); setTranscriptionMs(undefined); changeTranscript(''); setError(''); setSavedId(undefined); setAttemptedText(undefined); setSession(crypto.randomUUID());
   }
   if (!local || !matching) return null;
   const disabled = Boolean(busy || recording || closed || savedId || attemptedText !== undefined);
+  const stage = workflowStage({ capturing: recording || busy === 'Requesting microphone', hasAudio: Boolean(audio), hasTranscript: Boolean(transcript.trim()), hasDraft: Boolean(evidence), reviewed, saved: Boolean(savedId) });
+  const selectedCount = evidence ? sections.reduce((count, s) => count + evidence[s].length, 0) : 0;
   return <Card withBorder shadow="sm" mt="md" padding="lg">
     <Stack gap="md">
-      <Group justify="space-between"><Group gap="sm"><Title order={3}>Medical scribe</Title><Badge variant="light">Fictional demo</Badge></Group><Button variant="light" disabled={Boolean(busy || recording)} onClick={() => setOpen(!open)}>{open ? 'Hide scribe' : 'Open scribe'}</Button></Group>
+      <Group justify="space-between"><Group gap="sm"><Title order={3}>AI Medical Scribe</Title><Badge variant="light">Fictional demo</Badge><Badge variant="outline" color={savedId ? 'green' : 'gray'}>{savedId ? 'Saved · unsigned' : 'Unsigned draft'}</Badge></Group><Button variant="light" disabled={Boolean(busy || recording)} onClick={() => setOpen(!open)}>{open ? 'Hide scribe' : 'Open scribe'}</Button></Group>
       {open && <>
         <Text size="sm" c="dimmed">Patient: <strong>{patientName || patient.id}</strong> · Visit: {encounter.id}</Text>
         <Alert color="blue" title="Draft documentation only">Use fictional visits only. Audio and inference stay on this computer. Verify all transcript and note content. Saving does not sign or lock the existing chart note.</Alert>
         {closed && <Alert color="yellow">This encounter is closed or its chart is locked. Existing scribe drafts remain viewable.</Alert>}
         {error && <Alert color="red" role="alert" title="Action required">{error}</Alert>}
-        {busy && <Text role="status" c="dimmed">{busy}…</Text>}
-        <Checkbox label="I confirm this is a fictional conversation and recording is permitted." checked={consent} disabled={disabled} onChange={(e) => setConsent(e.currentTarget.checked)} />
+        <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="xs">
+          {['Capture', 'Verify transcript', 'Review SOAP', 'Save draft'].map((label, i) => <Card key={label} withBorder padding="xs" aria-current={stage === i ? 'step' : undefined}>
+            <Group gap="xs" wrap="nowrap">
+              <Badge circle color={stage > i ? 'green' : stage === i ? 'blue' : 'gray'} variant={stage === i ? 'filled' : 'light'}>{stage > i ? '✓' : i + 1}</Badge>
+              <Text size="sm" fw={stage === i ? 600 : 400}>{label}</Text>
+            </Group>
+            <Text size="xs" c="dimmed">{stage > i ? 'Complete' : stage === i ? 'Current step' : 'Pending'}</Text>
+          </Card>)}
+        </SimpleGrid>
+        {busy && <Group role="status" gap="xs"><Loader size="sm"/><Text size="sm">{busy}…</Text></Group>}
+        {(transcriptionMs !== undefined || generationMs !== undefined) && <Group gap="xs">
+          {transcriptionMs !== undefined && <Badge variant="light" color="gray">Last audio transcription: {(transcriptionMs / 1000).toFixed(2)}s</Badge>}
+          {generationMs !== undefined && <Badge variant="light" color="gray">Draft generation: {(generationMs / 1000).toFixed(2)}s</Badge>}
+          <Text size="xs" c="dimmed">Browser request times, including local processing.</Text>
+        </Group>}
+        <Checkbox label="I confirm this is a fictional conversation and recording is permitted." checked={consent} disabled={disabled} onChange={(e) => { setConsent(e.currentTarget.checked); setReviewed(false); }} />
         <Title order={4}>1. Capture conversation</Title>
         <Group>
           {recording ? <Button color="red" onClick={stop}>Stop recording</Button> : <Button disabled={!consent || disabled} onClick={() => void start()}>Record microphone</Button>}
           <FileButton accept="audio/*,video/webm,video/mp4" onChange={(file) => { if (file) acceptAudio(file); }} disabled={!consent || disabled}>{(props) => <Button {...props} variant="default" disabled={!consent || disabled}>Upload audio</Button>}</FileButton>
-          <Button variant="subtle" disabled={!consent || disabled} onClick={() => { setAudio(undefined); changeTranscript(sampleTranscript); }}>Use sample transcript</Button>
+          <Button variant="subtle" disabled={!consent || disabled} onClick={() => { setAudio(undefined); setRecordingMs(undefined); setTranscriptionMs(undefined); changeTranscript(sampleTranscript); }}>Use sample transcript</Button>
         </Group>
-        {recording && <Badge color="red">Recording · 10 minute limit</Badge>}
-        {audioUrl && <><audio controls src={audioUrl} style={{ width: '100%' }} /><Button variant="light" disabled={!consent || disabled} onClick={() => void runInference('transcribe')}>Transcribe audio</Button></>}
+        {recording && <Group><Badge color="red">Recording · {formatDuration(recordingMs ?? 0)}</Badge><Text size="xs" c="dimmed">10 minute limit</Text></Group>}
+        {audioUrl && !recording && <Card withBorder padding="sm"><Stack gap="xs">
+          <Group justify="space-between"><Text fw={500} size="sm">Captured audio</Text><Text size="xs" c="dimmed">{recordingMs !== undefined ? `Recorded ${formatDuration(recordingMs)} · ` : ''}{audio ? (audio.size / 1024).toFixed(0) : 0} KB</Text></Group>
+          <audio controls src={audioUrl} style={{ width: '100%' }} />
+          <Button variant="light" disabled={!consent || disabled} onClick={() => void runInference('transcribe')}>Transcribe audio</Button>
+        </Stack></Card>}
         <Title order={4}>2. Verify transcript</Title>
         <Textarea label="Conversation transcript" description="Correct transcription errors and add speaker labels or line breaks when needed. Changing the source invalidates the generated draft." placeholder="Record, upload, or use the sample…" value={transcript} onChange={(e) => changeTranscript(e.currentTarget.value)} minRows={5} autosize maxRows={12} disabled={!consent || disabled} maxLength={24000} />
         <Button disabled={!consent || !transcript.trim() || disabled} onClick={() => { if (!evidence || window.confirm('Replace the current draft with a new generation?')) void runInference('soap'); }}>Generate SOAP draft</Button>
         {evidence && <>
-          <Title order={4}>3. Review and edit SOAP note</Title>
-          <Text size="sm" c="dimmed">The model selects exact transcript lines rather than inventing clinical statements. Classification and transcription can still be wrong. Unselected sections require review; an empty section does not prove the conversation lacked information. Source evidence shows selected lines, not validation of subsequent clinician edits.</Text>
+          <Group justify="space-between">
+            <Title order={4}>3. Review and edit SOAP note</Title>
+            <Group gap="xs"><Badge variant="light">{selectedCount - manualIds.length} AI-selected</Badge><Badge variant="outline" color="gray">{manualIds.length} clinician-added</Badge></Group>
+          </Group>
+          <Text size="sm" c="dimmed">The model selects exact source lines; limited rule-based formatting makes recognized statements more readable. Unrecognized wording stays verbatim. Verify transcription, attribution, classification, omissions and all edits. Source evidence is not validation of the final note.</Text>
+          <Group>
+            <Button size="xs" variant="default" disabled={!consent || disabled} onClick={() => { if (window.confirm('Replace current note text and clinician edits with verbatim selected evidence?')) { setDraft(toDraft(evidence)); setReviewed(false); } }}>Restore verbatim draft</Button>
+          </Group>
           {(() => {
             const lines = transcript.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
             const selected = new Set(sections.flatMap((s) => evidence[s].map((item) => item.id)));
             const unselected = lines.map((text, i) => ({ text, id: i + 1 })).filter((line) => !selected.has(line.id));
             return unselected.length > 0 && <Alert color="yellow" title={`${unselected.length} unselected transcript line(s)`}>
               <Text size="sm">Review these for potentially omitted clinical information before saving. Add relevant lines to a section; leave questions and greetings unselected.</Text>
-              <details><summary>View unselected lines</summary>{unselected.map((line) => <Card key={line.id} withBorder padding="sm" mt="xs">
+              <details><summary>Review unselected lines</summary>{unselected.map((line) => <Card key={line.id} withBorder padding="sm" mt="xs">
                 <Stack gap="xs">
                   <Text size="sm">Line {line.id}: {line.text}</Text>
                   <Group gap="xs">
@@ -238,15 +282,16 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
           <SimpleGrid cols={{ base: 1, lg: 2 }}>
             {sections.map((s) => <Card key={s} withBorder padding="sm"><Stack gap="xs">
               <Textarea label={`${s[0].toUpperCase()}${s.slice(1)}`} value={draft[s]} onChange={(e) => { const value = e.currentTarget.value; setDraft((old) => ({ ...old, [s]: value })); setReviewed(false); }} autosize minRows={4} maxRows={10} disabled={disabled} />
-              <details><summary>Source evidence ({evidence[s].length})</summary>{evidence[s].map((item) => <Text key={item.id} size="sm" mt="xs">Line {item.id}: {item.text} {manualIds.includes(item.id) && <Badge size="xs" variant="light">Clinician added</Badge>}</Text>)}{!evidence[s].length && <Text size="sm">No selected evidence.</Text>}</details>
+              <details><summary>Source evidence ({evidence[s].length})</summary>{evidence[s].map((item) => <Text component="div" key={item.id} size="sm" mt="xs">Line {item.id}: {item.text} <Badge size="xs" variant="light" color={manualIds.includes(item.id) ? 'gray' : 'blue'}>{manualIds.includes(item.id) ? 'Clinician added' : 'AI selected'}</Badge></Text>)}{!evidence[s].length && <Text size="sm">No selected evidence.</Text>}</details>
             </Stack></Card>)}
           </SimpleGrid>
+          <Title order={4}>4. Confirm and save</Title>
           <Checkbox checked={reviewed} disabled={disabled} label="I reviewed the transcript and all four SOAP sections, corrected errors, and verified the patient and encounter." onChange={(e) => setReviewed(e.currentTarget.checked)} />
           {profile?.resourceType !== 'Practitioner' && <Alert color="yellow">Sign in as a practitioner to save a draft.</Alert>}
           {attemptedText !== undefined && !savedId && <Text size="sm">A save was attempted. Retry the same immutable draft to avoid duplicates.</Text>}
           {savedId ? <Alert color="green" title="Draft saved">Saved to this visit. <Link to={`/Patient/${patient.id}/DocumentReference/${savedId}`}>View patient document</Link>.</Alert> : <Button disabled={Boolean(busy || recording || closed || !reviewed || !consent || profile?.resourceType !== 'Practitioner')} onClick={() => void save()}>{attemptedText !== undefined ? 'Retry save' : 'Save reviewed draft (unsigned)'}</Button>}
         </>}
-        <Button variant="default" disabled={Boolean(busy || recording || (attemptedText !== undefined && !savedId))} onClick={() => { if (savedId || !transcript || window.confirm('Discard this unsaved scribe session?')) reset(); }}>Start new session</Button>
+        <Button variant="default" disabled={Boolean(busy || recording || (attemptedText !== undefined && !savedId))} onClick={() => { if (savedId || (!transcript && !audio) || window.confirm('Discard this unsaved scribe session?')) reset(); }}>Start new session</Button>
         <Title order={4}>Saved scribe notes</Title>
         {saved.length === 0 && <Text size="sm" c="dimmed">No saved scribe notes found for this visit.</Text>}
         {saved.map((doc) => <details key={doc.id}><summary>{doc.date ? new Date(doc.date).toLocaleString() : doc.id} · {doc.docStatus ?? 'unknown status'}</summary><Text component="pre" size="sm" style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{doc.content?.[0]?.attachment?.data ? decodeText(doc.content[0].attachment.data) : 'No inline note.'}</Text><Link to={`/Patient/${patient.id}/DocumentReference/${doc.id}`}>Open in Documents</Link></details>)}

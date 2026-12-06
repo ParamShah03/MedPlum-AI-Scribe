@@ -13,8 +13,8 @@ SECTIONS = ('subjective', 'objective', 'assessment', 'plan')
 MAX_AUDIO = 25 * 1024 * 1024
 MAX_TRANSCRIPT = 24000
 ORIGINS = {'http://localhost:3001', 'http://127.0.0.1:3001'}
-MODEL = os.getenv('SCRIBE_LLM_MODEL', 'qwen2.5:7b')
-WHISPER_MODEL = os.getenv('SCRIBE_WHISPER_MODEL', 'base.en')
+MODEL = os.getenv('SCRIBE_LLM_MODEL', 'qwen2.5:3b')
+WHISPER_MODEL = os.getenv('SCRIBE_WHISPER_MODEL', 'small.en')
 LOCK = threading.Lock()
 _whisper = None
 
