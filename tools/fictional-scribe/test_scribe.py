@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch
-from scribe import split_transcript, validate_selection, generate, SECTIONS
+from scribe import split_transcript, validate_selection, generate, SECTIONS, classify_line, standalone_question
 import json
 import io
 
@@ -54,10 +54,11 @@ class GroundingTests(unittest.TestCase):
         self.assertEqual(result['objective'], [])
 
     def test_ignore_preserves_original_line_ids(self):
-        responses = [self.model_response('ignore'), self.model_response('subjective')]
-        with patch('urllib.request.urlopen', side_effect=responses):
+        responses = [self.model_response('subjective')]
+        with patch('urllib.request.urlopen', side_effect=responses) as call:
             result = generate('Clinician: How are you?\nPatient: No fever.')
         self.assertEqual(result['subjective'], [{'id': 2, 'text': 'Patient: No fever.'}])
+        self.assertEqual(call.call_count, 1)
 
     def test_all_ignored_is_explicit_failure(self):
         with patch('urllib.request.urlopen', return_value=self.model_response('ignore')):
@@ -79,6 +80,41 @@ class GroundingTests(unittest.TestCase):
         with patch('scribe.time.monotonic', side_effect=[0, 181]):
             with self.assertRaisesRegex(ValueError, 'took too long'):
                 generate('Patient: No fever.')
+
+    def test_standalone_questions_skip_model(self):
+        with patch('urllib.request.urlopen') as call:
+            for line in ('Clinician: What brings you in today?',
+                         'Have you taken any medication?', 'Patient: Can I go home?'):
+                self.assertEqual(classify_line(line, 60), 'ignore')
+            call.assert_not_called()
+
+    def test_mixed_statement_not_automatically_discarded(self):
+        for line in ('Patient: I have a headache. Could it be serious?',
+                     'Have you checked my temperature? I had a fever yesterday.',
+                     'Patient: My pain is worse?'):
+            self.assertFalse(standalone_question(line))
+
+    def test_patient_schema_constrains_roles(self):
+        with patch('urllib.request.urlopen', return_value=self.model_response('subjective')) as call:
+            self.assertEqual(classify_line('Patient: I have a headache.', 60), 'subjective')
+        payload = json.loads(call.call_args.args[0].data)
+        self.assertEqual(payload['format']['properties']['section']['enum'], ['subjective', 'ignore'])
+
+    def test_conflicting_patient_category_is_unselected(self):
+        for category in ('assessment', 'objective', 'plan'):
+            with self.subTest(category=category):
+                with patch('urllib.request.urlopen', return_value=self.model_response(category)):
+                    self.assertEqual(classify_line('Patient: I think I have an infection.', 60), 'ignore')
+
+    def test_patient_can_still_be_ignored(self):
+        with patch('urllib.request.urlopen', return_value=self.model_response('ignore')):
+            self.assertEqual(classify_line('Patient: Hello.', 60), 'ignore')
+
+    def test_clinician_categories_remain_available(self):
+        with patch('urllib.request.urlopen', return_value=self.model_response('objective')) as call:
+            self.assertEqual(classify_line('Clinician: Lungs clear.', 60), 'objective')
+        payload = json.loads(call.call_args.args[0].data)
+        self.assertEqual(payload['format']['properties']['section']['enum'], [*SECTIONS, 'ignore'])
 
     def test_model_unavailable(self):
         with patch('urllib.request.urlopen', side_effect=OSError('connection refused')):
