@@ -1,7 +1,7 @@
 """Small fictional regression set; real local Ollama required, no FHIR writes."""
 import json
 import time
-from scribe import generate, MODEL
+from scribe import generate, MODEL, source_units
 
 CASES = [
     ('cough', [
@@ -42,7 +42,10 @@ def main():
     for name, cases in CASES:
         start = time.perf_counter()
         try:
-            result = generate('\n'.join(text for text, _ in cases))
+            transcript = '\n'.join(text for text, _ in cases)
+            if [unit['text'] for unit in source_units(transcript)] != [text for text, _ in cases]:
+                raise ValueError('Original regression set no longer maps one-to-one to evidence spans.')
+            result = generate(transcript)
         except (ValueError, RuntimeError) as exc:
             errors += 1
             print(f'{name}: GENERATION FAILED ({exc})', flush=True)

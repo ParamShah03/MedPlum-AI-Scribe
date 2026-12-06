@@ -5,7 +5,7 @@ import { useMedplum, useMedplumProfile } from '@medplum/react';
 import type { JSX } from 'react';
 import { useEffect, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
-import { assignEvidence, assertVisit, decodeText, emptyDraft, encodeText, formatDuration, formatNote, IDENTIFIER_SYSTEM, localMedplum, MAX_AUDIO, sampleTranscript, sections, toClinicalDraft, toDraft, validateEvidence, workflowStage } from './scribeCore';
+import { assignEvidence, assertVisit, decodeText, emptyDraft, encodeText, formatDuration, formatNote, IDENTIFIER_SYSTEM, localMedplum, MAX_AUDIO, sampleTranscript, sections, sourceUnits, toClinicalDraft, toDraft, validateEvidence, workflowStage } from './scribeCore';
 import type { Section, SoapEvidence } from './scribeCore';
 
 const SERVICE = 'http://127.0.0.1:8765';
@@ -212,6 +212,7 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
   if (!local || !matching) return null;
   const disabled = Boolean(busy || recording || closed || savedId || attemptedText !== undefined);
   const stage = workflowStage({ capturing: recording || busy === 'Requesting microphone', hasAudio: Boolean(audio), hasTranscript: Boolean(transcript.trim()), hasDraft: Boolean(evidence), reviewed, saved: Boolean(savedId) });
+  const units = evidence ? sourceUnits(transcript) : [];
   const selectedCount = evidence ? sections.reduce((count, s) => count + evidence[s].length, 0) : 0;
   return <Card withBorder shadow="sm" mt="md" padding="lg">
     <Stack gap="md">
@@ -257,19 +258,19 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
             <Title order={4}>3. Review and edit SOAP note</Title>
             <Group gap="xs"><Badge variant="light">{selectedCount - manualIds.length} AI-selected</Badge><Badge variant="outline" color="gray">{manualIds.length} clinician-added</Badge></Group>
           </Group>
-          <Text size="sm" c="dimmed">The model selects exact source lines; limited rule-based formatting makes recognized statements more readable. Unrecognized wording stays verbatim. Verify transcription, attribution, classification, omissions and all edits. Source evidence is not validation of the final note.</Text>
+          <Text size="sm" c="dimmed">The model selects exact source statements, including multiple statements from one transcript line; limited rule-based formatting makes recognized statements more readable. Unrecognized wording stays verbatim. Verify transcription, attribution, classification, omissions and all edits. Source evidence is not validation of the final note.</Text>
           <Group>
             <Button size="xs" variant="default" disabled={!consent || disabled} onClick={() => { if (window.confirm('Replace current note text and clinician edits with verbatim selected evidence?')) { setDraft(toDraft(evidence)); setReviewed(false); } }}>Restore verbatim draft</Button>
           </Group>
           {(() => {
-            const lines = transcript.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+            const lines = units;
             const selected = new Set(sections.flatMap((s) => evidence[s].map((item) => item.id)));
-            const unselected = lines.map((text, i) => ({ text, id: i + 1 })).filter((line) => !selected.has(line.id));
-            return unselected.length > 0 && <Alert color="yellow" title={`${unselected.length} unselected transcript line(s)`}>
-              <Text size="sm">Review these for potentially omitted clinical information before saving. Add relevant lines to a section; leave questions and greetings unselected.</Text>
-              <details><summary>Review unselected lines</summary>{unselected.map((line) => <Card key={line.id} withBorder padding="sm" mt="xs">
+            const unselected = lines.filter((line) => !selected.has(line.id));
+            return unselected.length > 0 && <Alert color="yellow" title={`${unselected.length} unselected transcript statement(s)`}>
+              <Text size="sm">Review these for potentially omitted clinical information before saving. Add relevant statements to a section; leave questions and greetings unselected.</Text>
+              <details><summary>Review unselected statements</summary>{unselected.map((line) => <Card key={line.id} withBorder padding="sm" mt="xs">
                 <Stack gap="xs">
-                  <Text size="sm">Line {line.id}: {line.text}</Text>
+                  <Text size="sm">Line {line.line}: {line.text}</Text>
                   <Group gap="xs">
                     {sections.map((section) => <Button key={section} size="compact-xs" variant="default" disabled={!consent || disabled} onClick={() => addSource(line.id, section)}>
                       + {section[0].toUpperCase()}{section.slice(1)}
@@ -282,7 +283,7 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
           <SimpleGrid cols={{ base: 1, lg: 2 }}>
             {sections.map((s) => <Card key={s} withBorder padding="sm"><Stack gap="xs">
               <Textarea label={`${s[0].toUpperCase()}${s.slice(1)}`} value={draft[s]} onChange={(e) => { const value = e.currentTarget.value; setDraft((old) => ({ ...old, [s]: value })); setReviewed(false); }} autosize minRows={4} maxRows={10} disabled={disabled} />
-              <details><summary>Source evidence ({evidence[s].length})</summary>{evidence[s].map((item) => <Text component="div" key={item.id} size="sm" mt="xs">Line {item.id}: {item.text} <Badge size="xs" variant="light" color={manualIds.includes(item.id) ? 'gray' : 'blue'}>{manualIds.includes(item.id) ? 'Clinician added' : 'AI selected'}</Badge></Text>)}{!evidence[s].length && <Text size="sm">No selected evidence.</Text>}</details>
+              <details><summary>Source evidence ({evidence[s].length})</summary>{evidence[s].map((item) => <Text component="div" key={item.id} size="sm" mt="xs">Line {units[item.id - 1]?.line}: {item.text} <Badge size="xs" variant="light" color={manualIds.includes(item.id) ? 'gray' : 'blue'}>{manualIds.includes(item.id) ? 'Clinician added' : 'AI selected'}</Badge></Text>)}{!evidence[s].length && <Text size="sm">No selected evidence.</Text>}</details>
             </Stack></Card>)}
           </SimpleGrid>
           <Title order={4}>4. Confirm and save</Title>

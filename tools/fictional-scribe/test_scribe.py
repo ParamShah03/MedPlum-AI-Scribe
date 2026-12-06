@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import patch
-from scribe import split_transcript, validate_selection, generate, SECTIONS, classify_line, standalone_question
+from scribe import split_transcript, validate_selection, generate, SECTIONS, classify_line, standalone_question, source_units
 import json
 import io
 
@@ -120,6 +120,94 @@ class GroundingTests(unittest.TestCase):
         with patch('urllib.request.urlopen', side_effect=OSError('connection refused')):
             with self.assertRaises(RuntimeError):
                 generate('Patient: I have a cough.')
+
+
+class SpanTests(unittest.TestCase):
+    def test_mixed_line_keeps_exact_source_and_line_number(self):
+        text = 'Doctor: Your throat is red on examination, this may be viral pharyngitis, and I recommend rest and hydration.'
+        self.assertEqual(source_units(text), [
+            {'id': 1, 'line': 1, 'text': 'Doctor: Your throat is red on examination,'},
+            {'id': 2, 'line': 1, 'text': 'this may be viral pharyngitis,'},
+            {'id': 3, 'line': 1, 'text': 'and I recommend rest and hydration.'},
+        ])
+
+    def test_uncertainty_stays_with_assessment(self):
+        text = 'Doctor: This could be a migraine, but the diagnosis is not confirmed. Further evaluation is needed before making a diagnosis.'
+        self.assertEqual([u['text'] for u in source_units(text)], [
+            'Doctor: This could be a migraine, but the diagnosis is not confirmed.',
+            'Further evaluation is needed before making a diagnosis.',
+        ])
+
+    def test_conservative_boundaries(self):
+        for text in (
+            'Doctor: If symptoms worsen, I recommend evaluation.',
+            'Clinician: Your temperature is 98.6 degrees Fahrenheit and oxygen saturation is 98 percent.',
+            'Patient: I have had a sore throat for three days and I deny difficulty breathing.',
+            'Doctor: The patient said, I recommend rest and hydration.',
+            'Doctor: The patient said "I feel better", and I recommend evaluation.',
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(source_units(text), [{'id': 1, 'line': 1, 'text': text}])
+
+    def test_split_classification_inherits_role_without_altering_evidence(self):
+        source = 'Doctor: Your throat is red on examination, this may be viral pharyngitis, and I recommend rest and hydration.'
+        with patch('scribe.classify_line', side_effect=['objective', 'assessment', 'plan']) as call:
+            result = generate(source)
+        self.assertEqual(result['assessment'], [{'id': 2, 'text': 'this may be viral pharyngitis,'}])
+        self.assertEqual(call.call_args_list[1].args[0], 'Doctor: this may be viral pharyngitis,')
+        self.assertIsNone(call.call_args_list[1].kwargs['context'])
+        self.assertTrue(call.call_args_list[1].kwargs['span'])
+        self.assertTrue(all(c.kwargs['span'] for c in call.call_args_list))
+
+    def test_unlabeled_patient_history_constrains_model_and_receives_context(self):
+        for text in ('I measured my temperature at home and it was 101 degrees Fahrenheit.', 'I do not have a fever or shortness of breath.'):
+            with self.subTest(text=text), patch('urllib.request.urlopen', return_value=GroundingTests.model_response('objective')) as call:
+                self.assertEqual(classify_line(text, 60, {'previous': 'How are you?', 'following': 'Your temperature is 98.6.'}), 'ignore')
+                payload = json.loads(call.call_args.args[0].data)
+                self.assertEqual(payload['format']['properties']['section']['enum'], ['subjective', 'ignore'])
+                self.assertEqual(json.loads(payload['messages'][-1]['content'])['target'], text)
+
+    def test_ordinary_labeled_statements_use_original_prompt(self):
+        from scribe import BASELINE_PROMPT
+        source = "Patient: I haven't taken any medication.\nPatient: I have no known medication allergies."
+        responses = [GroundingTests.model_response('subjective') for _ in range(2)]
+        with patch('urllib.request.urlopen', side_effect=responses) as call:
+            result = generate(source)
+        self.assertEqual([x['text'] for x in result['subjective']], source.splitlines())
+        for request, line in zip(call.call_args_list, source.splitlines()):
+            payload = json.loads(request.args[0].data)
+            self.assertEqual(payload['messages'][0]['content'], BASELINE_PROMPT)
+            self.assertEqual(payload['messages'][1]['content'], line)
+
+    def test_split_prompt_is_isolated_and_doctor_label_normalized(self):
+        from scribe import SPAN_PROMPT
+        source = 'Doctor: Your ankle is swollen on examination, this may be a sprain, and I recommend follow-up.'
+        responses = [GroundingTests.model_response(s) for s in ('objective', 'assessment', 'plan')]
+        with patch('urllib.request.urlopen', side_effect=responses) as call:
+            result = generate(source)
+        self.assertEqual(result['objective'], [{'id': 1, 'text': 'Doctor: Your ankle is swollen on examination,'}])
+        expected = ['Clinician: Your ankle is swollen on examination,', 'Clinician: this may be a sprain,', 'Clinician: and I recommend follow-up.']
+        for request, target in zip(call.call_args_list, expected):
+            payload = json.loads(request.args[0].data)
+            self.assertEqual(payload['messages'][0]['content'], SPAN_PROMPT)
+            self.assertEqual(payload['messages'][1]['content'], target)
+
+    def test_unlabeled_complete_statement_retains_context(self):
+        from scribe import CLASSIFY_PROMPT
+        source = 'Have you taken any medication?\nNo, I have not.'
+        with patch('urllib.request.urlopen', return_value=GroundingTests.model_response('subjective')) as call:
+            generate(source)
+        payload = json.loads(call.call_args.args[0].data)
+        self.assertEqual(payload['messages'][0]['content'], CLASSIFY_PROMPT)
+        context = json.loads(payload['messages'][1]['content'])
+        self.assertEqual(context['previous'], 'Have you taken any medication?')
+        self.assertEqual(context['target'], 'No, I have not.')
+
+    def test_original_evaluation_has_unchanged_evidence_units(self):
+        from evaluate_soap import CASES
+        for _, cases in CASES:
+            lines = [text for text, _ in cases]
+            self.assertEqual([u['text'] for u in source_units('\n'.join(lines))], lines)
 
 
 if __name__ == '__main__':

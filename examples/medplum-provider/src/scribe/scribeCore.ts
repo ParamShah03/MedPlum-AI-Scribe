@@ -17,8 +17,37 @@ export function emptyDraft(): SoapDraft {
   return { subjective: '', objective: '', assessment: '', plan: '' };
 }
 
-export function validateEvidence(value: unknown, transcript: string): SoapEvidence {
+// Must match scribe.py source_units. The frontend independently reconstructs
+// evidence candidates from the unchanged transcript; never trust model text.
+export function sourceUnits(transcript: string): (Evidence & { line: number })[] {
+  const role = /^(patient|clinician|doctor)\s*:\s*/i;
+  const transition = /[.;,]\s+(?=(?:and\s+)?(?:this (?:may be|could be|is likely)|my assessment is|(?:i|we) (?:recommend|advise|agreed|plan to)|further evaluation (?:is needed|is required)|your (?:temperature|oxygen saturation|blood pressure|pulse|lungs|throat)\b)\b)/gi;
+  const dependent = /\b(?:if|unless|provided that|only when|in case|as long as|because|whether|said|says|told|reports?|reported|quoted)\b/i;
+  const units: (Evidence & { line: number })[] = [];
   const lines = transcript.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  lines.forEach((source, index) => {
+    const boundaries: number[] = [];
+    if (role.exec(source)?.[1].toLowerCase() !== 'patient' && !/["“”]/.test(source)) {
+      let start = 0;
+      for (const match of source.matchAll(transition)) {
+        const end = match.index + match[0].length;
+        if (dependent.test(source.slice(start, end))) continue;
+        boundaries.push(end);
+        start = end;
+      }
+    }
+    const starts = [0, ...boundaries];
+    const ends = [...boundaries, source.length];
+    starts.forEach((start, i) => {
+      const text = source.slice(start, ends[i]).trim();
+      if (text) units.push({ id: units.length + 1, line: index + 1, text });
+    });
+  });
+  return units;
+}
+
+export function validateEvidence(value: unknown, transcript: string): SoapEvidence {
+  const lines = sourceUnits(transcript).map((unit) => unit.text);
   if (!value || typeof value !== 'object' || Object.keys(value).length !== sections.length) {
     throw new Error('Unexpected SOAP response.');
   }
@@ -49,7 +78,7 @@ export function assignEvidence(
   section: Section
 ): { evidence: SoapEvidence; draft: SoapDraft } {
   const current = validateEvidence(evidence, transcript);
-  const lines = transcript.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const lines = sourceUnits(transcript).map((unit) => unit.text);
   if (!sections.includes(section) || !Number.isInteger(id) || id < 1 || !lines[id - 1]) {
     throw new Error('Invalid source line or section.');
   }
@@ -77,20 +106,22 @@ export function toDraft(evidence: SoapEvidence): SoapDraft {
 export function formatClinicalLine(section: Section, text: string): string {
   if (text.includes('?') || /[\r\n]/.test(text)) return text;
   if (section === 'subjective') {
-    return text
+    const formatted = text
       .replace(/^Patient: I have had (?=\S)/i, 'Patient reports having had ')
       .replace(/^Patient: I am not taking (?=\S)/i, 'Patient reports not taking ')
       .replace(/^Patient: I have not taken (?=\S)/i, 'Patient reports not having taken ')
       .replace(/^Patient: I haven't taken (?=\S)/i, 'Patient reports not having taken ');
+    // Keep compound first-person statements verbatim rather than changing only half.
+    return formatted !== text && /\b(?:I|my|me|mine)\b/i.test(formatted) ? text : formatted;
   }
   if (section === 'objective') {
     return text
-      .replace(/^Clinician: Your temperature is (?=\d)/i, 'Clinician: Temperature: ')
-      .replace(/^Clinician: Your oxygen saturation is (?=\d)/i, 'Clinician: Oxygen saturation: ')
-      .replace(/^Clinician: Your lungs sound (?=\S)/i, 'Clinician: Lungs sound ');
+      .replace(/^(?:Clinician|Doctor): Your temperature is (?=\d)/i, 'Clinician: Temperature: ')
+      .replace(/^(?:Clinician|Doctor): Your oxygen saturation is (?=\d)/i, 'Clinician: Oxygen saturation: ')
+      .replace(/^(?:Clinician|Doctor): Your lungs sound (?=\S)/i, 'Clinician: Lungs sound ');
   }
-  if (section === 'assessment') return text.replace(/^Clinician: My assessment is (?=\S)/i, 'Clinician assessment: ');
-  if (section === 'plan') return text.replace(/^Clinician: We agreed on (?=\S)/i, 'Agreed plan: ');
+  if (section === 'assessment') return text.replace(/^(?:Clinician|Doctor): My assessment is (?=\S)/i, 'Clinician assessment: ');
+  if (section === 'plan') return text.replace(/^(?:Clinician|Doctor): We agreed on (?=\S)/i, 'Agreed plan: ');
   return text;
 }
 
