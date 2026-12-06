@@ -1,9 +1,10 @@
 import { Alert, Badge, Button, Card, Checkbox, FileButton, Group, Loader, SimpleGrid, Stack, Text, Textarea, Title } from '@mantine/core';
+import { hideNotification, showNotification } from '@mantine/notifications';
 import type { WithId } from '@medplum/core';
 import type { DocumentReference, Encounter, Patient } from '@medplum/fhirtypes';
 import { useMedplum, useMedplumProfile } from '@medplum/react';
 import type { JSX } from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { Link, useParams } from 'react-router';
 import { assignEvidence, assertVisit, decodeText, emptyDraft, encodeText, formatDuration, formatNote, IDENTIFIER_SYSTEM, localMedplum, MAX_AUDIO, sampleTranscript, sections, sourceUnits, toClinicalDraft, toDraft, validateEvidence, workflowStage } from './scribeCore';
 import type { Section, SoapEvidence } from './scribeCore';
@@ -12,11 +13,23 @@ const SERVICE = 'http://127.0.0.1:8765';
 const MAX_DURATION_MS = 10 * 60 * 1000;
 
 async function request(path: string, body: Blob | string, contentType: string, signal: AbortSignal): Promise<unknown> {
-  const response = await fetch(`${SERVICE}/${path}`, {
-    method: 'POST', body, signal, headers: { 'Content-Type': contentType, 'X-Scribe-Demo': '1' },
-  });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error || 'Local scribe request failed.');
+  let response: Response;
+  try {
+    response = await fetch(`${SERVICE}/${path}`, {
+      method: 'POST', body, signal, headers: { 'Content-Type': contentType, 'X-Scribe-Demo': '1' },
+    });
+  } catch {
+    if (signal.aborted) throw new Error('The request timed out. Try a shorter recording or transcript and retry.');
+    throw new Error('Cannot reach the local scribe service. Start the Python scribe server and retry.');
+  }
+  let result: { error?: unknown };
+  try {
+    result = await response.json();
+  } catch {
+    if (signal.aborted) throw new Error('The request timed out. Try a shorter recording or transcript and retry.');
+    throw new Error('The local scribe service returned an unreadable response. Restart it and retry.');
+  }
+  if (!response.ok) throw new Error(typeof result?.error === 'string' ? result.error : 'Local scribe request failed. Retry the operation.');
   return result;
 }
 
@@ -39,7 +52,21 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
   const [manualIds, setManualIds] = useState<number[]>([]);
   const [reviewed, setReviewed] = useState(false);
   const [busy, setBusy] = useState('');
-  const [error, setError] = useState('');
+  const errorNotificationId = `scribe-error-${useId()}`;
+  // Use the existing Provider notification host, matching other Medplum errors.
+  // A stable ID replaces previous failures instead of stacking stale messages.
+  const setError = useCallback((message: string): void => {
+    hideNotification(errorNotificationId);
+    if (message) {
+      showNotification({
+        id: errorNotificationId,
+        color: 'red',
+        message,
+        autoClose: false,
+        styles: { description: { whiteSpace: 'pre-line', overflowWrap: 'anywhere' } },
+      });
+    }
+  }, [errorNotificationId]);
   const [saved, setSaved] = useState<WithId<DocumentReference>[]>([]);
   const [session, setSession] = useState(() => crypto.randomUUID());
   const [attemptedText, setAttemptedText] = useState<string>();
@@ -70,6 +97,11 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
   }, []);
 
   useEffect(() => {
+    if (!open || !local || !matching) setError('');
+    return () => { setError(''); };
+  }, [open, local, matching, patient.id, encounter.id, setError]);
+
+  useEffect(() => {
     if (!recording) return;
     const tick = () => {
       if (recordingStart.current !== undefined) setRecordingMs(performance.now() - recordingStart.current);
@@ -93,7 +125,7 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
       .then((docs) => { if (!ignore) setSaved(docs.filter((d) => d.subject?.reference === `Patient/${patient.id}` && d.context?.encounter?.some((e) => e.reference === `Encounter/${encounter.id}`))); })
       .catch(() => { if (!ignore) setError('Could not load existing scribe notes.'); });
     return () => { ignore = true; };
-  }, [encounter.id, local, matching, medplum, open, patient.id, savedId]);
+  }, [encounter.id, local, matching, medplum, open, patient.id, savedId, setError]);
 
   function invalidate(): void {
     setEvidence(undefined); setDraft(emptyDraft()); setManualIds([]); setReviewed(false); setGenerationMs(undefined);
@@ -219,9 +251,8 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
       <Group justify="space-between"><Group gap="sm"><Title order={3}>AI Medical Scribe</Title><Badge variant="light">Fictional demo</Badge><Badge variant="outline" color={savedId ? 'green' : 'gray'}>{savedId ? 'Saved · unsigned' : 'Unsigned draft'}</Badge></Group><Button variant="light" disabled={Boolean(busy || recording)} onClick={() => setOpen(!open)}>{open ? 'Hide scribe' : 'Open scribe'}</Button></Group>
       {open && <>
         <Text size="sm" c="dimmed">Patient: <strong>{patientName || patient.id}</strong> · Visit: {encounter.id}</Text>
-        <Alert color="blue" title="Draft documentation only">Use fictional visits only. Audio and inference stay on this computer. Verify all transcript and note content. Saving does not sign or lock the existing chart note.</Alert>
+        <Text size="xs" c="dimmed">Fictional visits only · Local audio and AI processing · Review required before unsigned save. The existing chart note is unchanged.</Text>
         {closed && <Alert color="yellow">This encounter is closed or its chart is locked. Existing scribe drafts remain viewable.</Alert>}
-        {error && <Alert color="red" role="alert" title="Action required">{error}</Alert>}
         <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="xs">
           {['Capture', 'Verify transcript', 'Review SOAP', 'Save draft'].map((label, i) => <Card key={label} withBorder padding="xs" aria-current={stage === i ? 'step' : undefined}>
             <Group gap="xs" wrap="nowrap">
@@ -242,7 +273,7 @@ export function ScribePanel({ encounter, patient, locked }: { encounter: WithId<
         <Group>
           {recording ? <Button color="red" onClick={stop}>Stop recording</Button> : <Button disabled={!consent || disabled} onClick={() => void start()}>Record microphone</Button>}
           <FileButton accept="audio/*,video/webm,video/mp4" onChange={(file) => { if (file) acceptAudio(file); }} disabled={!consent || disabled}>{(props) => <Button {...props} variant="default" disabled={!consent || disabled}>Upload audio</Button>}</FileButton>
-          <Button variant="subtle" disabled={!consent || disabled} onClick={() => { setAudio(undefined); setRecordingMs(undefined); setTranscriptionMs(undefined); changeTranscript(sampleTranscript); }}>Use sample transcript</Button>
+          <Button variant="subtle" disabled={!consent || disabled} onClick={() => { setAudio(undefined); setRecordingMs(undefined); setTranscriptionMs(undefined); changeTranscript(sampleTranscript); setError(''); }}>Use sample transcript</Button>
         </Group>
         {recording && <Group><Badge color="red">Recording · {formatDuration(recordingMs ?? 0)}</Badge><Text size="xs" c="dimmed">10 minute limit</Text></Group>}
         {audioUrl && !recording && <Card withBorder padding="sm"><Stack gap="xs">

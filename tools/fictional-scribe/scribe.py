@@ -19,13 +19,30 @@ LOCK = threading.Lock()
 _whisper = None
 
 
+class ScribeInputError(ValueError):
+    """Controlled validation message safe to display to the fictional-demo user."""
+
+
+def public_error(path, exc):
+    """Never expose raw dependency errors, local paths, or input in responses."""
+    if isinstance(exc, ScribeInputError):
+        return 422, str(exc)
+    if isinstance(exc, (json.JSONDecodeError, UnicodeError)):
+        return 422, 'Invalid request. Check the input and retry.'
+    if path == '/transcribe':
+        if isinstance(exc, ValueError):
+            return 422, 'Could not decode this audio. Upload a valid WAV, MP3, M4A, WebM or Ogg recording and try again.'
+        return 503, 'Transcription failed. Check the local Whisper setup and retry with a valid recording.'
+    return 503, 'SOAP generation failed. Check that Ollama is running and the configured model is available, then retry.'
+
+
 def split_transcript(text):
     if not isinstance(text, str) or not text.strip() or len(text) > MAX_TRANSCRIPT:
-        raise ValueError('Transcript must contain 1–24,000 characters.')
+        raise ScribeInputError('Transcript must contain 1–24,000 characters.')
     # Never split decimals or invent text. Keep speaker attribution when present.
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     if len(lines) > 400:
-        raise ValueError('Transcript has too many lines (maximum 400).')
+        raise ScribeInputError('Transcript has too many lines (maximum 400).')
     return [{'id': i + 1, 'text': line} for i, line in enumerate(lines)]
 
 
@@ -67,24 +84,24 @@ def source_units(text):
             if fragment:
                 units.append({'id': len(units) + 1, 'line': line['id'], 'text': fragment})
     if len(units) > 800:
-        raise ValueError('Transcript contains too many evidence spans (maximum 800).')
+        raise ScribeInputError('Transcript contains too many evidence spans (maximum 800).')
     return units
 
 
 def validate_selection(selection, lines):
     """The model can select existing evidence IDs only, not write clinical facts."""
     if not isinstance(selection, dict) or set(selection) != set(SECTIONS):
-        raise ValueError('Invalid model response: expected four SOAP sections.')
+        raise ScribeInputError('Invalid model response: expected four SOAP sections.')
     lookup = {line['id']: line['text'] for line in lines}
     seen = set()
     result = {}
     for section in SECTIONS:
         ids = selection[section]
         if not isinstance(ids, list):
-            raise ValueError('Invalid model response: expected a list of evidence IDs.')
+            raise ScribeInputError('Invalid model response: expected a list of evidence IDs.')
         for i in ids:
             if type(i) is not int or i not in lookup or i in seen:
-                raise ValueError('Invalid model response: unknown or repeated evidence ID.')
+                raise ScribeInputError('Invalid model response: unknown or repeated evidence ID.')
             seen.add(i)
         result[section] = [{'id': i, 'text': lookup[i]} for i in sorted(ids)]
     return result
@@ -230,7 +247,7 @@ def classify_line(statement, timeout, context=None, span=False):
         raise RuntimeError('Local SOAP model unavailable or returned invalid JSON.') from exc
     if (not isinstance(result, dict) or set(result) != {'section'}
             or result['section'] not in (*SECTIONS, 'ignore')):
-        raise ValueError('Invalid model response: expected one SOAP category or ignore.')
+        raise ScribeInputError('Invalid model response: expected one SOAP category or ignore.')
     # Fail closed on a valid category that contradicts the explicit role.
     # The original line remains visible in the clinician's unselected list.
     return result['section'] if result['section'] in allowed else 'ignore'
@@ -246,7 +263,7 @@ def generate(text):
     for line in lines:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            raise ValueError('SOAP generation took too long. Try a shorter transcript.')
+            raise ScribeInputError('SOAP generation took too long. Try a shorter transcript.')
         source = original[line['line'] - 1]['text']
         role = ROLE.match(source)
         statement = line['text']
@@ -262,11 +279,11 @@ def generate(text):
                        'source_line': source[:1000]}
         section = classify_line(statement, timeout=min(remaining, 60), context=context, span=is_span)
         if time.monotonic() > deadline:
-            raise ValueError('SOAP generation took too long. Try a shorter transcript.')
+            raise ScribeInputError('SOAP generation took too long. Try a shorter transcript.')
         if section != 'ignore':
             selection[section].append(line['id'])
     if not any(selection.values()):
-        raise ValueError('No clinical evidence selected. Review the transcript, clarify speaker labels, or retry.')
+        raise ScribeInputError('No clinical evidence selected. Review the transcript, clarify speaker labels, or retry.')
     # Reconstruct content only from the original source, never model prose.
     return validate_selection(selection, lines)
 
@@ -278,7 +295,7 @@ def transcribe(audio, content_type):
              'video/webm': '.webm', 'video/mp4': '.mp4'}
     suffix = types.get(content_type.split(';')[0].lower().strip())
     if not suffix or not audio:
-        raise ValueError('Choose a non-empty WebM, M4A, MP3, WAV or Ogg audio file.')
+        raise ScribeInputError('Choose a non-empty WebM, M4A, MP3, WAV or Ogg audio file.')
     with tempfile.TemporaryDirectory(prefix='fictional-scribe-') as directory:
         path = Path(directory) / ('visit' + suffix)
         path.write_bytes(audio)
@@ -290,7 +307,7 @@ def transcribe(audio, content_type):
             lines = [s.text.strip() for s in segments if s.text.strip()]
     transcript = '\n'.join(lines)
     if not transcript:
-        raise ValueError('No speech detected. Check the recording and try again.')
+        raise ScribeInputError('No speech detected. Check the recording and try again.')
     split_transcript(transcript)
     return transcript
 
@@ -341,29 +358,29 @@ class Handler(BaseHTTPRequestHandler):
             return self.respond(404, {'error': 'Not found.'})
         limit = MAX_AUDIO if self.path == '/transcribe' else MAX_TRANSCRIPT * 6 + 1024
         try:
-            length = int(self.headers.get('Content-Length', '0'))
+            try:
+                length = int(self.headers.get('Content-Length', '0'))
+            except ValueError as exc:
+                raise ScribeInputError('Invalid request length.') from exc
             if not 0 < length <= limit:
                 return self.respond(413, {'error': 'Request is empty or too large.'})
             self.connection.settimeout(30)
             body = self.rfile.read(length)
             if len(body) != length:
-                raise ValueError('Incomplete request.')
+                raise ScribeInputError('Incomplete request.')
             if self.path == '/transcribe':
                 result = {'transcript': transcribe(body, self.headers.get('Content-Type', ''))}
             else:
                 if self.headers.get('Content-Type', '').split(';')[0] != 'application/json':
-                    raise ValueError('Expected JSON.')
+                    raise ScribeInputError('Expected JSON.')
                 data = json.loads(body)
                 if not isinstance(data, dict):
-                    raise ValueError('Expected a JSON object.')
+                    raise ScribeInputError('Expected a JSON object.')
                 result = {'sections': generate(data.get('transcript'))}
             self.respond(200, result)
-        except ValueError as exc:
-            # JSON errors can echo input in some libraries; only disclose known validation messages.
-            message = 'Invalid request.' if isinstance(exc, (json.JSONDecodeError, UnicodeError)) else str(exc)
-            self.respond(422, {'error': message})
-        except Exception:
-            self.respond(503, {'error': 'Local inference failed. Check Whisper/Ollama setup, audio format, and retry.'})
+        except Exception as exc:
+            status, message = public_error(self.path, exc)
+            self.respond(status, {'error': message})
 
 
 if __name__ == '__main__':

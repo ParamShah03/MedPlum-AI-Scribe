@@ -210,5 +210,39 @@ class SpanTests(unittest.TestCase):
             self.assertEqual([u['text'] for u in source_units('\n'.join(lines))], lines)
 
 
+class PublicErrorTests(unittest.TestCase):
+    def test_invalid_audio_does_not_expose_temporary_path(self):
+        from scribe import public_error
+        status, message = public_error('/transcribe', ValueError('Invalid data: /private/tmp/visit.wav'))
+        self.assertEqual(status, 422)
+        self.assertIn('Could not decode', message)
+        self.assertNotIn('/private/tmp', message)
+
+    def test_controlled_validation_message_preserved(self):
+        from scribe import public_error, ScribeInputError
+        self.assertEqual(public_error('/transcribe', ScribeInputError('No speech detected.')),
+                         (422, 'No speech detected.'))
+
+    def test_model_failure_is_actionable_without_raw_error(self):
+        from scribe import public_error
+        status, message = public_error('/soap', RuntimeError('private model error'))
+        self.assertEqual(status, 503)
+        self.assertIn('Ollama', message)
+        self.assertNotIn('private model error', message)
+
+    def test_unexpected_transcription_failure_has_safe_message(self):
+        from scribe import public_error
+        status, message = public_error('/transcribe', TypeError('private dependency error'))
+        self.assertEqual(status, 503)
+        self.assertIn('Whisper', message)
+        self.assertNotIn('private dependency error', message)
+
+    def test_malformed_json_has_safe_message(self):
+        from scribe import public_error
+        status, message = public_error('/soap', json.JSONDecodeError('private input', 'invalid', 0))
+        self.assertEqual(status, 422)
+        self.assertNotIn('private input', message)
+
+
 if __name__ == '__main__':
     unittest.main()
