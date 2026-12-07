@@ -1,188 +1,281 @@
-# Medical scribe — local Medplum Provider prototype
+# AI Medical Scribe for Medplum
 
-**Development handoff; not a verified end-to-end submission. Fictional data only.**
+**Param Shah · Local, fictional-data prototype · December 2026**
 
-This overlay targets Medplum upstream commit `280dc02b000eeaa131118b4033be1a53d14a7251` (Provider 5.2.18 as inspected via GitHub). It adds a Medical scribe card to the Provider visit Notes screen, a local-only demo seeder, and a small local Python inference service. The existing native chart-note editing/signing workflow is unchanged. No deployment is required.
+A clinician can record or upload a spoken visit, correct its transcript, generate a source-grounded SOAP draft, review and edit it, and save it to the selected patient and encounter in Medplum. The feature is integrated into the existing Provider encounter screen; it does not replace or sign the native chart note.
 
-## What is included
+**Scope:** fictional visits only. This is an interview prototype, not a clinically validated or production-ready medical device. Clinician review is required; the AI can omit or misclassify information and speech recognition can be wrong.
 
-- Record microphone audio (up to ten minutes / 25 MB), upload an audio file, or use a sample transcript to test the non-audio workflow.
-- Local English speech recognition with faster-whisper; transcript editing before generation.
-- Conservative automatic clause segmentation derives non-overlapping exact evidence spans from the unchanged transcript. Local Ollama classifies each candidate span into Subjective, Objective, Assessment or Plan (or ignore); selected fragments may originate from the same transcript line. Unlabeled and segmented statements receive bounded adjacent context. The service and client independently reconstruct candidate spans and validate selected IDs and exact source text. No clinician split-approval step is added. The draft uses limited deterministic formatting of recognized speaker-labeled statements, with verbatim fallback and a restore-verbatim action. No model-generated clinical prose is accepted. Missing evidence is labeled, not filled with assumptions.
-- Four editable SOAP sections, source evidence with AI/clinician attribution, one-click assignment of unselected source spans, explicit clinician review checkbox, unsigned save.
-- Guided workflow, recording timer, and actual browser request times for transcription and SOAP generation.
-- Saved notes are FHIR R4 `DocumentReference` resources (status `current`, docStatus `preliminary`), with subject `Patient/{id}`, context.encounter `Encounter/{id}`, authenticated practitioner author, LOINC progress-note type, and UTF-8 inline plain-text attachment. The existing chart note is not overwritten. The encounter panel lists saved notes and the Documents screen can preview the text.
-- Demo setup creates two fictional patients and encounters; repeat runs reuse resources using conditional create.
+## Quick overview
 
-## Prerequisites (macOS)
+| Component | Implementation |
+| --- | --- |
+| UI | Medplum Provider, React, TypeScript, Mantine |
+| Speech recognition | Faster Whisper `small.en`, CPU/int8 |
+| SOAP extraction | Qwen 2.5 3B via local Ollama, deterministic candidate segmentation and selective contextual classification |
+| Inference service | Python HTTP sidecar, loopback only |
+| Persistence | Medplum FHIR R4 `DocumentReference`, unsigned/preliminary, linked to Patient and Encounter |
+| Infrastructure | Medplum API, PostgreSQL 16, Valkey (Redis-compatible) |
 
-Git, Docker Desktop running, Node **22.22+ within 22.x or 24.2+ within 24.x** (per pinned root package), compatible npm (upstream specifies 11.21.3), Python 3.11 or 3.12 recommended for speech dependencies, and [Ollama](https://ollama.com/download). Chrome is recommended for microphone capture. Allow disk space for the Medplum monorepo, npm dependencies, Docker services and models. The initial install and model downloads require internet; inference is local afterward. No paid API key is needed.
+The implementation is on branch `ai-scribe`, based on Medplum upstream commit `280dc02b000eeaa131118b4033be1a53d14a7251` (5.2.18). Upstream source and licensing are retained.
 
-## 1. Clone and apply the code
+## 1. Run locally
 
-Extract this ZIP alongside (not inside) your intended Medplum checkout. From the directory containing the extracted folder:
+### Prerequisites
 
-```bash
-git clone https://github.com/medplum/medplum.git
-cd medplum
-git checkout 280dc02b000eeaa131118b4033be1a53d14a7251
-git switch -c feature/medical-scribe
-python3 ../medplum-scribe-starter/apply.py .
-git status --short
-git diff
-```
+- macOS (tested on Apple M1, 8 GB unified memory); Git, Docker Desktop, Node and npm, Python 3.12, Ollama, Chrome or another browser with microphone support.
+- Upstream root package supports Node 22.22+ within 22.x or 24.2+ within 24.x; it declares npm 11.21.3. Local development used Node 24.13.1 and npm 11.8.0.
+- Start Docker Desktop before running Compose. Initial dependency and model downloads require internet; no paid inference API or external AI key is needed afterward. Allow disk space for the monorepo, Docker images, dependencies and model weights.
+- Use a checkout path without spaces where practical (the Compose bind mount caused a setup problem during development).
 
-The installer checks the exact commit and upstream insertion anchors, then copies the feature files. It refuses to overwrite existing feature files or modified integration files. It does not push or commit. Review the files before running. The original upstream license and attribution remain in modified files; new code is intended as an Apache-2.0-compatible contribution.
+### Clone and build
 
-## 2. Install/build and run Medplum
-
-From `medplum/`:
+From a directory in which you want a fresh checkout (requires access to the submission repository):
 
 ```bash
-npm ci
+git clone --branch ai-scribe https://github.com/ParamShah03/MedPlum-AI-Scribe.git medplum-scribe
+cd medplum-scribe
+npm ci --include=dev
 npm run build
+npm run build --workspace medplum-provider
 docker compose up -d
+docker compose ps
 ```
 
-The Provider README calls for the full workspace build. For the API alone upstream documents `npm run build:fast`. See the [pinned Provider README](https://github.com/medplum/medplum/blob/280dc02b000eeaa131118b4033be1a53d14a7251/examples/medplum-provider/README.md) and [upstream run-the-stack guide](https://www.medplum.com/docs/contributing/run-the-stack).
+All subsequent terminal instructions start from the repository root unless stated otherwise. No starter ZIP or overlay installer is needed.
 
-Terminal A (Medplum API):
+### Terminal 1 — Medplum API
 
 ```bash
 cd packages/server
 npm run dev
 ```
 
-From another terminal, verify:
+From a separate terminal, verify `curl http://localhost:8103/healthcheck` reports `ok: true`, `postgres: true` and `redis: true`.
 
-```bash
-curl http://localhost:8103/healthcheck
-```
-
-Expected upstream health response: `ok: true`, `postgres: true`, `redis: true`.
-
-Terminal B (Provider; from repo root):
+### Terminal 2 — Provider application
 
 ```bash
 cd examples/medplum-provider
-cp .env.defaults .env
-# Edit the existing MEDPLUM_BASE_URL line in .env so it is exactly:
-# MEDPLUM_BASE_URL=http://localhost:8103/
+[ -f .env ] || cp .env.defaults .env
+```
+
+Edit `.env` so the existing `MEDPLUM_BASE_URL` line is exactly:
+
+```dotenv
+MEDPLUM_BASE_URL=http://localhost:8103/
+```
+
+Do not overwrite an existing customized `.env`. Then run:
+
+```bash
 npm run dev
 ```
 
-Do not overwrite an existing customized `.env`; edit it instead. Open `http://localhost:3001/`. Use the default local dev account `admin@example.com` / `medplum_admin` only for local development. If Provider previously pointed to the hosted service, clear site session storage or use a new browser profile. If the local account is not a Practitioner, create/sign in as one using Medplum's normal account setup. The scribe intentionally refuses a hosted Medplum base URL. The general Medplum admin app can also be started with `cd packages/app && npm run dev` (port 3000), useful for inspecting FHIR resources.
+Open <http://localhost:3001/>. For a fresh default local development stack, sign in using the upstream development account `admin@example.com` / `medplum_admin` (local only). Use a Practitioner profile. If the browser was previously connected to hosted Medplum, use a clean browser profile or clear the local Provider session storage and sign in again. The scribe deliberately does not operate against a hosted Medplum URL.
 
-## 3. Run local speech and SOAP inference
+### Terminal 3 — Ollama
 
-Terminal C: launch the Ollama app, or run `ollama serve` if it is not already running. In another terminal:
+Start the Ollama desktop application or, if not already running:
+
+```bash
+ollama serve
+```
+
+In a separate terminal:
 
 ```bash
 ollama pull qwen2.5:3b
+ollama list
 ```
 
-The default Ollama model is `qwen2.5:3b`; set `SCRIBE_LLM_MODEL` to another locally installed model if changing it. The default Whisper model is `small.en`; set `SCRIBE_WHISPER_MODEL` to another compatible English Whisper model if needed. The first audio request may need to download model weights; prime this before a walkthrough.
-
-Terminal D (from Medplum repo root):
+### Terminal 4 — Python scribe service
 
 ```bash
 cd tools/fictional-scribe
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+python -m pip check
 python -m unittest -v
 python scribe.py
 ```
 
-Verify `curl http://127.0.0.1:8765/health`. It reports configuration and listener health, not actual model readiness. The service is bound only to loopback; POST requests require a permitted local Provider Origin and a custom header. This is a local prototype, **not production authentication**.
+The pinned speech dependencies are `faster-whisper==1.2.1` and `av==18.1.0`. Pinning PyAV resolves an audio-decoding compatibility failure found during local development. The default LLM is `qwen2.5:3b` and the default Whisper model is `small.en`; override with `SCRIBE_LLM_MODEL` and `SCRIBE_WHISPER_MODEL` only when testing alternatives.
 
-## 4. Demonstrate the feature
-
-1. In Provider, click **Scribe Demo** under Quick Links; click **Create or find fictional visits**.
-2. Open Avery Demo-Cough's visit. Under Notes, open Medical scribe. Confirm fictional recording permission.
-3. Record a short two-person conversation or upload audio. Stop recording; listen if desired; click **Transcribe audio**. Fix transcription errors and add speaker labels/line breaks as needed. Alternatively **Use sample transcript** bypasses audio for debugging only.
-4. Click **Generate SOAP draft**. Inspect all four sections and expand Source evidence. Notice that missing information is not inferred.
-5. Edit a section; check the review checkbox. Click **Save reviewed draft (unsigned)**. Verify the success message and document link.
-6. Reload, reopen the same visit and scribe; verify the saved content is still visible. Open the patient's Documents view and inspect the note. Open Jordan's visit and verify Avery's note does not appear. Verify the DocumentReference JSON in the admin app: patient reference, encounter reference, practitioner author, preliminary status, content.
-
-### Fictional spoken conversation to read aloud
-
-Patient: I have had a dry cough for three days. No fever or shortness of breath.
-
-Patient: I am not taking any medication for the cough.
-
-Clinician: Your temperature is 98.6 degrees Fahrenheit and oxygen saturation is 98 percent.
-
-Clinician: Your lungs sound clear on examination.
-
-Clinician: My assessment is a possible viral upper respiratory infection.
-
-Clinician: We agreed on rest, fluids, and follow-up if symptoms worsen.
-
-These are fictional statements for software testing, not clinical recommendations. For a second case use: “Patient: My headache started yesterday. I have no nausea.” No exam, assessment or plan was documented; those sections should remain marked missing.
-
-For a reproducible synthetic audio recording on macOS, use the built-in `say` tool (optional; voices vary by installation):
+Verify from another terminal:
 
 ```bash
-say -o /tmp/scribe-demo.aiff 'I have had a dry cough for three days. No fever or shortness of breath. My lungs sound clear on examination. My clinician said possible viral illness. We agreed on follow-up if symptoms worsen.'
-afconvert -f WAVE -d LEI16 /tmp/scribe-demo.aiff /tmp/scribe-demo.wav
+curl http://127.0.0.1:8765/health
 ```
 
-Upload `/tmp/scribe-demo.wav`. This single-voice sample is for transport/STT smoke testing, not speaker attribution evaluation.
+Expected configuration response:
 
-## 5. Test and verify before submission
+```json
+{"ok":true,"mode":"fictional-local","llm":"qwen2.5:3b","whisper":"small.en"}
+```
 
-Run the repository's Provider build and tests from root:
+This endpoint confirms the listener and configured models, not model readiness. The first transcription can download model weights; transcribe a fictional sample once before the demo.
+
+### Optional terminal 5 — Medplum Admin
+
+```bash
+cd packages/app
+npm run dev
+```
+
+Open <http://localhost:3000/> to inspect actual FHIR resource JSON.
+
+| Service | Local address/port |
+| --- | --- |
+| Provider | `http://localhost:3001` |
+| Admin (optional) | `http://localhost:3000` |
+| Medplum API | `http://localhost:8103` |
+| Python scribe | `http://127.0.0.1:8765` |
+| Ollama | `http://127.0.0.1:11434` |
+| PostgreSQL / Valkey | `5432` / `6379` |
+
+Upstream reference: [Provider README at the pinned commit](https://github.com/medplum/medplum/blob/280dc02b000eeaa131118b4033be1a53d14a7251/examples/medplum-provider/README.md) and [Medplum local-stack guide](https://www.medplum.com/docs/contributing/run-the-stack).
+
+## 2. Demonstrate the workflow
+
+1. In Provider, open **Scribe Demo** from Quick Links and click **Create or find fictional visits**. Repeat calls reuse the two fictional patient/encounter pairs (Avery Demo-Cough and Jordan Demo-Followup).
+2. Open Avery's visit, select the Note & Tasks section and open **AI Medical Scribe**. Confirm fictional recording permission.
+3. Record a short fictional conversation or upload audio. Stop recording, play it back if needed and select **Transcribe audio**. Review transcription errors and speaker attribution; labels can be added manually. Alternatively select **Use sample transcript** for a deterministic text-only demonstration.
+4. Click **Generate SOAP draft**. Review all four editable sections, expand source evidence and check any unselected statements. Add relevant omitted spans with the existing section assignment buttons or edit the note directly. Restore verbatim evidence if needed (this replaces current note edits).
+5. Confirm clinical review and click **Save reviewed draft (unsigned)**. Open **View patient document**. Reload the visit to verify persistence. Open Jordan's visit to check that Avery's notes are not listed there.
+
+### Fictional spoken example
+
+Read the utterances naturally, with a pause between turns. Speaker labels can be supplied during transcript review if necessary. These are test statements, not medical advice.
+
+```text
+Patient: I have had a dry cough for three days. No fever or shortness of breath.
+Patient: I am not taking any medication for the cough.
+Clinician: Your temperature is 98.6 degrees Fahrenheit and oxygen saturation is 98 percent.
+Clinician: Your lungs sound clear on examination.
+Clinician: My assessment is a possible viral upper respiratory infection.
+Clinician: We agreed on rest, fluids, and follow-up if symptoms worsen.
+```
+
+For a mixed-statement demonstration, paste the following unchanged into the transcript editor and generate:
+
+```text
+Patient: I have had a sore throat for three days and I deny difficulty breathing.
+Doctor: Your throat is red on examination, this may be viral pharyngitis, and I recommend rest and hydration.
+```
+
+The final implementation placed the four candidate spans into the four correct SOAP sections in local testing, without asking the clinician to split the transcript. This is a known regression example, not a guarantee for arbitrary conversations.
+
+## 3. Architecture and design choices
+
+```mermaid
+flowchart TD
+    U[Clinician in Medplum Provider] --> C[Record or upload audio]
+    C -->|POST /transcribe| W[Python sidecar: Faster Whisper small.en]
+    W --> T[Editable transcript]
+    U -->|Optional sample text| T
+    T -->|POST /soap| S[Deterministic source-span segmentation]
+    S --> R[Selective prompt routing and guardrails]
+    R -->|Local API| Q[Ollama: Qwen 2.5 3B]
+    Q --> V[Backend category and evidence validation]
+    V --> F[Frontend independent span validation and formatting]
+    F --> E[Clinician review, edit and confirm]
+    E -->|Fresh encounter read + conditional create| M[Medplum FHIR API]
+    M --> P[(PostgreSQL)]
+    M --> K[Valkey cache]
+    M -->|Filtered DocumentReference search| U
+```
+
+The Python sidecar processes audio or transcript data; it does not receive a Medplum access token, patient ID or encounter ID as separate request fields. Ollama receives transcript statements and, where applicable, nearby context. It does not receive audio or have chart mutation tools. Medplum handles identities and note persistence using the signed-in practitioner.
+
+**Source-grounded extraction instead of free-form generation.** The model returns a constrained category for each candidate span. Python and TypeScript derive matching candidate units from the original transcript and validate evidence IDs, exact text and duplicate selection. A conservative segmentation rule allows different clauses from one line to populate different sections without changing the transcript. Normal speaker-labeled statements retain the earlier classification prompt, segmented clauses use focused prompts with inherited attribution for inference, and ordinary unlabeled statements receive bounded adjacent context. Clear standalone questions can bypass model inference; explicit patient reports and some first-person report patterns are constrained to Subjective or Ignore. None of these safeguards guarantees semantic correctness.
+
+**Presentation separated from evidence.** Limited rule-based wording changes make recognized statements easier to read; unknown or unsafe-to-rewrite patterns stay verbatim. Original evidence is visible and recoverable. Unselected statements remain available for review. A source edit invalidates the draft, and review must be renewed after editing. Clinician edits are not automatically fact-checked.
+
+**Local model choice.** Whisper `small.en` improved word error rate on the same human-recorded fictional sample (9.80% to 3.92%). Qwen 3B matched 7B on the original 20-item development set with lower observed latency; it is the more practical default on an 8 GB Mac. See [evaluation and testing](scribe-docs/EVALUATION.md) for complete measurements and caveats.
+
+**Native integration and recovery.** Mantine fits the existing encounter UI. Native Medplum notifications surface actionable errors without scrolling and without exposing raw inference exceptions or temporary audio paths. Audio capture is bounded (10 minutes, 25 MB); transcript and generation limits prevent unbounded requests. Actual browser inference-request timings are shown to the clinician.
+
+### Persistence and identity
+
+| FHIR field | Value / purpose |
+| --- | --- |
+| `resourceType` | `DocumentReference` |
+| `status` / `docStatus` | `current` / `preliminary` (unsigned) |
+| `subject.reference` | Selected `Patient/{id}` |
+| `context.encounter[].reference` | Selected `Encounter/{id}` |
+| `author[].reference` | Signed-in `Practitioner/{id}` |
+| `type.coding` | LOINC `11506-3` (Progress note) |
+| `identifier` | Unique in-memory session UUID, under the scribe identifier system |
+| `content[].attachment` | UTF-8 text/plain SOAP note, Base64 encoded (not encrypted) |
+
+The save path re-reads the encounter without cache, checks patient association and encounter status, and uses Medplum conditional create. A submitted payload is frozen for same-session retries; the returned resource is checked against the expected identity and content. Encounter note searches use both patient and encounter references and recheck them client-side. The native chart note is not overwritten or signed. This is application-level filtering and client-side protection, not a new authorization policy.
+
+### Code map
+
+| Path | Responsibility |
+| --- | --- |
+| `examples/medplum-provider/src/scribe/ScribePanel.tsx` | Capture, review, timers, notifications, saving |
+| `examples/medplum-provider/src/scribe/scribeCore.ts` | Evidence helpers, formatting, validation, identity guards |
+| `examples/medplum-provider/src/scribe/ScribeDemoPage.tsx` | Idempotent fictional-data setup |
+| `examples/medplum-provider/src/components/encounter/EncounterChart.tsx` | Integration with visit chart |
+| `tools/fictional-scribe/scribe.py` | Local HTTP API, transcription, segmentation, classification |
+| `tools/fictional-scribe/test_scribe.py` | Backend regression and error tests |
+| `examples/medplum-provider/src/scribe/scribeCore.test.ts` | Frontend helper tests |
+| `tools/fictional-scribe/evaluate_*.py` | Fictional classification evaluations |
+| `tools/fictional-scribe/benchmark_whisper.py` | Same-audio speech-model comparison |
+
+## 4. Verification and measured results
+
+The full feature was exercised locally on the M1 Mac, including actual microphone input, upload, Whisper and Ollama inference, note editing, saving/reloading, patient and encounter filtering, closed encounter UI protection, invalid audio rejection, duplicate-click prevention and offline save recovery. The saved FHIR JSON and decoded SOAP text were inspected. The feature-specific suites contain 23 frontend and 33 backend tests; the developer reported all passing after the final patches. This is not a claim that the entire upstream Medplum suite was run.
+
+| Measurement | Result |
+| --- | --- |
+| Original development regression | 20/20 (100%) |
+| Known-failure span regression | 19/20 (95%) |
+| Combined development classification | 39/40 (97.5%); mean 3.21 s across 8 short visits |
+| New fictional holdout | 27/33 exact expected matches (81.82%); 7/7 visits completed; mean 3.005 s |
+| Holdout correct relevant recall / selected precision | 22/28 (78.57%) / 22/24 (91.67%) |
+| Human recording WER (`base.en` → `small.en`) | 9.80% → 3.92%; 60% relative reduction on one recording |
+
+The holdout was created after feature freeze and not used for further AI tuning. All cases are fictional; exact-match scoring penalizes differences in span boundaries, and these small datasets are not clinical validation. The full [evaluation and reliability report](scribe-docs/EVALUATION.md) includes failure analysis and reproduction commands.
+
+Run feature tests from the repo root:
 
 ```bash
 npm run build --workspace medplum-provider
 npm run test --workspace medplum-provider -- src/scribe/scribeCore.test.ts
-npm run test --workspace medplum-provider -- src/components/encounter/EncounterChart.test.tsx
+cd tools/fictional-scribe
+source .venv/bin/activate
+python -m unittest -v
 ```
 
-### Verification status at handoff
+With Ollama running, execute `python evaluate_soap.py`, `python evaluate_span_cases.py`, and `python evaluate_unseen_cases.py` in the same activated environment. Scores may vary with model versions and runtime. The span regression script returns a nonzero exit when there is a mismatch; this is expected if the known 19/20 result recurs. See the evaluation report for benchmark audio creation and expected results.
 
-- Passed in the assistant's isolated environment: 8 Python unit tests (grounding, schema validation, invalid IDs, missing input, mocked LLM and failure behavior); strict TypeScript compilation of `scribeCore.ts`; 11 Node assertions for helper behavior, including identity validation and Unicode.
-- Not yet run: actual repository clone, overlay application against real files, full TypeScript/React build, Vitest in Medplum, local Docker/API, real microphone and Whisper inference, actual Ollama response, FHIR create/search/preview, and upstream regressions. Network/Docker were unavailable in the assistant runtime. Do not describe these as passing until you personally run them.
+## 5. Limitations and next steps
 
-Manual acceptance checks (record actual results and failures):
+- No automatic speaker diarization. Whisper can mishear clinical terms, and the transcript may combine speakers or contain fragmented turns. The clinician must verify speaker attribution and wording.
+- Automatic segmentation recognizes limited transitions. Unfamiliar mixed clauses, short contextual answers, some patient-reported home measurements and uncertain diagnosis/plan boundaries remain challenging. The holdout exposes these failures. A next step is more general source-span extraction with context-aware attribution and a larger clinician-labeled evaluation set, not simply adding rules for the existing holdout.
+- The source-validation contract limits model-generated text; it cannot prove that selected text is true, complete or correctly categorized. Display transformations and clinician edits need review. No clinical validation, model confidence calibration, or production medical safety assurance is claimed.
+- The local service is loopback-bound and checks allowed Host/Origin and a custom header; these are local safeguards, not authenticated production access control. No intentional raw-audio or transcript persistence is implemented; temporary audio is cleaned on normal completion, but crashes may leave files. The reviewed note is persisted. Local dependencies and weights need initial downloads. Real PHI must not be used.
+- Conditional create protects the same in-memory session. Rapid duplicate clicks and ordinary offline-save retry were tested, but successful server creation followed by a lost response was not explicitly simulated. Reloading after an uncertain response loses the in-memory session key. The fresh encounter read does not atomically coordinate with concurrent chart signing/status changes. Durable idempotency and server-side workflow enforcement are future work.
+- The prototype does not implement complete provenance/audit of AI suggestions and edits, production consent/retention governance, streaming transcription, or comprehensive browser automation. Production would require these, access-policy enforcement, observability, clinical evaluation and broader security testing.
 
-| Case | Expected |
-| --- | --- |
-| Microphone and audio upload | Real speech becomes editable transcript |
-| Missing objective/assessment/plan | Explicit missing statement, not invented measurements or plan |
-| Negation and uncertainty | “No fever” and “possible” remain intact |
-| Incorrect speaker or ambiguity | Clinician can fix transcript/labels and regenerate; no unreviewed save |
-| Transcript edit after generation | Draft invalidated; must regenerate |
-| Save without review | Disabled |
-| Switch encounters | Component resets, old audio stopped, no stale generation saved to new encounter |
-| Wrong patient route | Scribe hidden / fresh identity assertion rejects mismatched visit |
-| Save and reload | Correct patient's encounter-specific draft persists |
-| Network error during save | Retry same immutable session ID; no duplicate for the same session |
-| Model or service down | Clear error; source is retained |
-| Closed/locked visit | New draft UI disabled; verify no save |
-| Hosted API | Scribe and demo seeding disabled |
+## 6. AI assistance and development effort
 
-## Design choices and limitations
+ChatGPT was used to inspect relevant Medplum source, propose implementation alternatives, generate initial code and iterative patches, help debug dependency failures, create test/evaluation scripts, and draft documentation. Generated code was not treated as automatically correct. I applied the changes locally, ran builds and unit tests, exercised the real browser/audio/FHIR workflow, compared model outputs with fictional source statements, measured runtime, reported failures, and iterated on the architecture and UI. In particular, I rejected a proposed manual split-approval workflow in favor of automatic segmentation, retained the smaller model after benchmarking, and requested native notification styling. AI-assisted tests and manual verification provide different kinds of evidence; neither establishes clinical validity.
 
-Medplum owns identity, encounter state, authorization and persistence. React/Mantine fit the Provider codebase; a tiny Python sidecar isolates audio/LLM dependencies. The AI receives transcript text only, no Medplum access token or identifiers. It has no access to orders, diagnoses or chart mutation APIs. The conditional-create identifier makes retries idempotent within a live session; reloading after an ambiguous response loses that in-memory key, so check existing saved notes before starting a new session. A fresh encounter read checks patient association/status immediately before save, but does not atomically coordinate with concurrent chart signing. DocumentReference is a separate preliminary note, not a legally signed ClinicalImpression. Existing note is not replaced or signed. Full interoperability and policy checks are still needed.
+**Actual development effort: [ENTER ACTUAL TOTAL HOURS BEFORE SUBMISSION].**
 
-The extractive model response is constrained to source evidence; deterministic display formatting can change wording, and the clinician must verify that meaning is preserved. Neither approach proves semantic accuracy. Whisper can mishear words; an LLM can select an irrelevant line, misclassify a question, omit content or lose context, and clinician edits can add content. There is no diarization, no medical accuracy validation, no long-recording streaming. `evaluate_soap.py` checks the original development regression dataset; `evaluate_span_cases.py` checks known mixed-clause, measurement provenance and unlabeled-denial failures using unchanged transcripts. Neither is independent clinical validation. Candidate segmentation only recognizes limited boundary patterns, can miss mixed clauses or separate dependent language incorrectly, and context and classification can still be wrong. Clinician review remains mandatory. `benchmark_whisper.py` compares speech recognition on the same reference audio. No raw audio or transcript is intentionally persisted by this app; only the reviewed note is saved in Medplum. Audio exists temporarily on local disk during inference; process crashes may leave temporary files. Local models may download weights from the internet on first use. Do not use real PHI. A production version would need authenticated inference, access-policy integration, consent and retention governance, audit/provenance, durable idempotency, concurrency protection, speaker attribution, medical evaluation, browser/end-to-end tests and operational monitoring.
+This value must reflect time actually spent on repository familiarization, setup, design, implementation and review, debugging, testing, and documentation. It is intentionally not estimated from chat timestamps.
 
-## AI use and time spent (complete before sending)
+## Troubleshooting and submission hygiene
 
-AI assistance: ChatGPT inspected upstream source via GitHub, proposed the architecture, drafted the overlay and tests, and executed isolated Python/TypeScript checks. The developer must review each diff, run the complete stack, verify clinical source fidelity and FHIR linkage, fix issues, and record the actual results. Do not present AI-generated tests as evidence of end-to-end functionality.
+- API unhealthy: confirm Docker Desktop is running, run `docker compose ps` from root, and inspect the server terminal. Avoid deleting the database volume merely to resolve a startup error.
+- Local inference unavailable: check `curl http://127.0.0.1:8765/health`, `ollama list`, and that the Python service is using the activated `.venv` with the pinned requirements. Restart only the affected service. If port 11434 is in use, Ollama may already be running.
+- Audio error: use a valid supported recording, grant browser microphone permission, and verify the PyAV pin. The initial model load may take longer than later requests.
+- Provider points to hosted API: fix `.env`, restart Provider and use a clean local session. Scribe is intentionally disabled for hosted URLs.
+- To stop the demo, use Ctrl+C in the running service terminals and `docker compose stop` from root if desired; this preserves the database volume.
 
-Record your actual hands-on time, including review, setup, debugging, testing and walkthrough preparation. Suggested log (not actual time):
-
-| Activity | Actual time |
-| --- | --- |
-| Understanding Medplum and design | TBD |
-| Local setup and model setup | TBD |
-| Implementation and code review | TBD |
-| Testing, fixes and documentation | TBD |
-| Total | TBD |
-
-## Submission
-
-Use a private fork/repository or a Git patch/ZIP shared directly with the reviewer, rather than publishing an interview take-home publicly without permission. Do not include `.env`, credentials, recordings, model files, database dumps or real patient data. Include the final running instructions, actual verification status, time log and remaining improvements. Do not send this development handoff as a finished submission until the local acceptance checks have been completed.
+Share the `ai-scribe` branch with the reviewer through an authorized private repository or approved code-delivery method. Do not commit `.env`, credentials, `.venv`, model weights, recordings, database dumps or real patient data. Keep upstream notices. The actual-time field above must be completed before sending.
