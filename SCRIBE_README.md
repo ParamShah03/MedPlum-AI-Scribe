@@ -266,9 +266,18 @@ With Ollama running, execute `python evaluate_soap.py`, `python evaluate_span_ca
 
 ChatGPT was used to inspect relevant Medplum source, propose implementation alternatives, generate initial code and iterative patches, help debug dependency failures, create test/evaluation scripts, and draft documentation. Generated code was not treated as automatically correct. I applied the changes locally, ran builds and unit tests, exercised the real browser/audio/FHIR workflow, compared model outputs with fictional source statements, measured runtime, reported failures, and iterated on the architecture and UI. In particular, I rejected a proposed manual split-approval workflow in favor of automatic segmentation, retained the smaller model after benchmarking, and requested native notification styling. AI-assisted tests and manual verification provide different kinds of evidence; neither establishes clinical validity.
 
-**Actual development effort: [ENTER ACTUAL TOTAL HOURS BEFORE SUBMISSION].**
+**Actual development effort: approximately 16.5 hours (including AI-assisted development and hands-on verification).**
 
-This value must reflect time actually spent on repository familiarization, setup, design, implementation and review, debugging, testing, and documentation. It is intentionally not estimated from chat timestamps.
+| Activity | Hours |
+| --- | ---: |
+| Understanding Medplum and architecture design | 1 |
+| Environment and AI model setup | 1.5 |
+| Core implementation and code review | 8 |
+| AI optimization and benchmarking | 2 |
+| UI/UX improvements | 1 |
+| Reliability and FHIR testing | 2 |
+| Documentation and demo preparation | 1 |
+| **Total** | **16.5** |
 
 ## Troubleshooting and submission hygiene
 
@@ -278,4 +287,4 @@ This value must reflect time actually spent on repository familiarization, setup
 - Provider points to hosted API: fix `.env`, restart Provider and use a clean local session. Scribe is intentionally disabled for hosted URLs.
 - To stop the demo, use Ctrl+C in the running service terminals and `docker compose stop` from root if desired; this preserves the database volume.
 
-Share the `ai-scribe` branch with the reviewer through an authorized private repository or approved code-delivery method. Do not commit `.env`, credentials, `.venv`, model weights, recordings, database dumps or real patient data. Keep upstream notices. The actual-time field above must be completed before sending.
+Share the `ai-scribe` branch with the reviewer through an authorized private repository or approved code-delivery method. Do not commit `.env`, credentials, `.venv`, model weights, recordings, database dumps or real patient data. Keep upstream notices.
